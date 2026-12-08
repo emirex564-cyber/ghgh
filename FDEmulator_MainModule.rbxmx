@@ -1839,44 +1839,35 @@ local SKYBOX_OR_LIGHTING_CLASSES: { [string]: boolean } = {
 	DepthOfFieldEffect = true,
 }
 
+-- Classes that are NEVER created by normal Roblox core/character scripts and are strictly
+-- reserved for trusted/whitelisted users (creating them untrusted = instant 1-minute ban).
+-- Note: `Sound`, `Part`, `Model`, etc. are NOT blindly banned here because Roblox's built-in
+-- `RbxCharacterSounds` creates default `Sound`s on spawn; foreign `AssetId`s on ANY class
+-- are still caught and banned by the `ASSET_ID_PROPS` check below!
 local RESTRICTED_FOREIGN_CREATE_CLASSES: { [string]: boolean } = {
 	Sky = true,
 	Atmosphere = true,
 	Clouds = true,
-	Decal = true,
-	Texture = true,
 	Hint = true,
 	Message = true,
-	Explosion = true,
-	MeshPart = true,
-	SpecialMesh = true,
-	FileMesh = true,
-	Sound = true,
-	Tool = true,
-	HopperBin = true,
-	Model = true,
-	Part = true,
-	WedgePart = true,
-	CornerWedgePart = true,
-	TrussPart = true,
-	Seat = true,
-	VehicleSeat = true,
-	SpawnLocation = true,
-	ScreenGui = true,
-	BillboardGui = true,
-	SurfaceGui = true,
-	ParticleEmitter = true,
-	Fire = true,
-	Smoke = true,
-	Sparkles = true,
-	Trail = true,
-	Beam = true,
-	Highlight = true,
 	ColorCorrectionEffect = true,
 	BloomEffect = true,
 	BlurEffect = true,
 	SunRaysEffect = true,
 	DepthOfFieldEffect = true,
+}
+
+-- Roblox's built-in RbxCharacterSounds default sound names inside HumanoidRootPart
+local DEFAULT_CHAR_SOUND_NAMES: { [string]: boolean } = {
+	Running = true,
+	Jumping = true,
+	Died = true,
+	FreeFalling = true,
+	GettingUp = true,
+	Climbing = true,
+	Landing = true,
+	Splash = true,
+	Swimming = true,
 }
 
 local knownGameAssets: { [string]: boolean } = {}
@@ -1994,12 +1985,26 @@ local function checkUntrustedPacketAbuse(player: Player, packet: any, cidMap: { 
 			end
 			if type(item.props) == "table" then
 				local rawProps = item.props
-				for pi = 1, #rawProps - 1, 2 do
-					local pName = DecodeProp(rawProps[pi])
-					if pName and ASSET_ID_PROPS[pName] then
-						local norm = normalizeAssetId(UnpackVal(rawProps[pi + 1]))
-						if norm and not knownGameAssets[norm] then
-							return "Unauthorized unknown asset (" .. pName .. ")"
+				local isDefaultCharSound = false
+				if cls == "Sound" and typeof(par) == "Instance" and par.Name == "HumanoidRootPart" then
+					for pi = 1, #rawProps - 1, 2 do
+						if DecodeProp(rawProps[pi]) == "Name" then
+							local n = UnpackVal(rawProps[pi + 1])
+							if type(n) == "string" and DEFAULT_CHAR_SOUND_NAMES[n] then
+								isDefaultCharSound = true
+							end
+							break
+						end
+					end
+				end
+				if not isDefaultCharSound then
+					for pi = 1, #rawProps - 1, 2 do
+						local pName = DecodeProp(rawProps[pi])
+						if pName and ASSET_ID_PROPS[pName] then
+							local norm = normalizeAssetId(UnpackVal(rawProps[pi + 1]))
+							if norm and not knownGameAssets[norm] then
+								return "Unauthorized unknown asset (" .. pName .. ")"
+							end
 						end
 					end
 				end
@@ -4953,6 +4958,23 @@ local function classifyAndRegister(inst: Instance, isInitialScan: boolean)
 	end
 	if not FDConfig.ReplicateSounds and inst:IsA("Sound") then
 		return
+	end
+	-- Never replicate Roblox's built-in RbxCharacterSounds inside HumanoidRootPart
+	if inst:IsA("Sound") and inst.Parent and inst.Parent.Name == "HumanoidRootPart" then
+		local nm = inst.Name
+		if
+			nm == "Running"
+			or nm == "Jumping"
+			or nm == "Died"
+			or nm == "FreeFalling"
+			or nm == "GettingUp"
+			or nm == "Climbing"
+			or nm == "Landing"
+			or nm == "Splash"
+			or nm == "Swimming"
+		then
+			return
+		end
 	end
 
 	if type(sid) == "number" then
