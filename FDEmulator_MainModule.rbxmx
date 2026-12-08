@@ -1,0 +1,5836 @@
+<roblox version="4">
+  <Item class="ModuleScript" referent="0">
+    <Properties>
+      <string name="Name">MainModule</string>
+      <string name="Source"><![CDATA[--!strict
+-- MainModule: One-line server loader for the Filtering Disabled Emulator.
+-- Upload this ModuleScript (named "MainModule") to Roblox as a Model, then run:
+--     require(YOUR_ASSET_ID)('WHITELIST(PlayerName)')
+-- or with optional config overrides:
+--     require(YOUR_ASSET_ID)({ DebugLog = true, TrustedUsers = { "PlayerName" } })
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local ServerScriptService = game:GetService("ServerScriptService")
+local StarterPlayer = game:GetService("StarterPlayer")
+
+local Loader = {}
+
+local function refreshOnlineTrustAttributes(cfg: any)
+	if type(cfg.IsPlayerTrusted) ~= "function" then
+		return
+	end
+	for _, player in ipairs(Players:GetPlayers()) do
+		player:SetAttribute("_FD_Trusted", cfg.IsPlayerTrusted(player))
+	end
+end
+
+local function applyConfigArg(cfg: any, arg: any)
+	if type(arg) == "string" or type(arg) == "number" then
+		if type(cfg.AddTrustedUsers) == "function" then
+			cfg.AddTrustedUsers(arg)
+		end
+	elseif type(arg) == "table" then
+		if #arg > 0 then
+			if type(cfg.AddTrustedUsers) == "function" then
+				cfg.AddTrustedUsers(arg)
+			end
+		else
+			for k, v in pairs(arg) do
+				if k == "TrustedUsers" and type(cfg.AddTrustedUsers) == "function" then
+					cfg.AddTrustedUsers(v)
+				else
+					cfg[k] = v
+				end
+			end
+		end
+	end
+	refreshOnlineTrustAttributes(cfg)
+end
+
+local function bootstrap(arg: any): boolean
+	if not RunService:IsServer() then
+		warn("[FD MainModule] require(assetId) must be called from a Server Script.")
+		return false
+	end
+
+	-- Respect explicit FilteringEnabled = true override if set before loading
+	local existingAttr = workspace:GetAttribute("FilteringEnabled")
+	local forceEnable = type(arg) == "table" and arg.FilteringEnabled == false
+	if existingAttr == true and not forceEnable then
+		warn("[FD MainModule] workspace FilteringEnabled attribute is true; skipping load.")
+		return false
+	end
+	workspace:SetAttribute("FilteringEnabled", false)
+
+	-- Idempotency check: if already loaded on this server, don't duplicate
+	local existingFolder = ReplicatedStorage:FindFirstChild("FD")
+	if existingFolder and existingFolder:GetAttribute("_FD_Loaded") == true then
+		-- Apply any runtime config / WHITELIST(...) overrides if provided
+		if arg ~= nil then
+			local cfgMod = existingFolder:FindFirstChild("FDConfig")
+			if cfgMod and cfgMod:IsA("ModuleScript") then
+				local cfg = require(cfgMod) :: any
+				applyConfigArg(cfg, arg)
+			end
+		end
+		return true
+	end
+
+	-- 1. Create ReplicatedStorage.FD container & shared modules
+	local fdFolder = (existingFolder :: Folder?) or Instance.new("Folder")
+	fdFolder.Name = "FD"
+	fdFolder:SetAttribute("_FD_Loaded", true)
+	fdFolder.Parent = ReplicatedStorage
+
+	local configTemplate = script:FindFirstChild("FDConfig")
+	if configTemplate and not fdFolder:FindFirstChild("FDConfig") then
+		local cfgClone = configTemplate:Clone()
+		cfgClone.Parent = fdFolder
+	end
+
+	-- Apply optional config / WHITELIST(...) overrides before FDServer starts
+	if arg ~= nil then
+		local cfgMod = fdFolder:FindFirstChild("FDConfig")
+		if cfgMod and cfgMod:IsA("ModuleScript") then
+			local cfg = require(cfgMod) :: any
+			applyConfigArg(cfg, arg)
+		end
+	end
+
+	local protocolTemplate = script:FindFirstChild("FDProtocol")
+	if protocolTemplate and not fdFolder:FindFirstChild("FDProtocol") then
+		protocolTemplate:Clone().Parent = fdFolder
+	end
+
+	-- 2. Create remotes synchronously
+	if not fdFolder:FindFirstChild("FD_Reliable") then
+		local reliable = Instance.new("RemoteEvent")
+		reliable.Name = "FD_Reliable"
+		reliable.Parent = fdFolder
+	end
+
+	if not fdFolder:FindFirstChild("FD_Unreliable") then
+		local unreliable = Instance.new("UnreliableRemoteEvent")
+		unreliable.Name = "FD_Unreliable"
+		unreliable.Parent = fdFolder
+	end
+
+	-- 3. Install & start FDServer in ServerScriptService
+	local fdServerTemplate = script:FindFirstChild("FDServer")
+	if fdServerTemplate and fdServerTemplate:IsA("Script") then
+		if not ServerScriptService:FindFirstChild("FDServer") then
+			local serverClone = fdServerTemplate:Clone()
+			serverClone.Parent = ServerScriptService
+			serverClone.Disabled = false
+		end
+	end
+
+	-- 4. Install FDClient into StarterPlayerScripts (for all future players & respawns)
+	local fdClientTemplate = script:FindFirstChild("FDClient")
+	if fdClientTemplate and fdClientTemplate:IsA("LocalScript") then
+		local starterPlayerScripts = StarterPlayer:WaitForChild("StarterPlayerScripts")
+		if not starterPlayerScripts:FindFirstChild("FDClient") then
+			local clientStarter = fdClientTemplate:Clone()
+			clientStarter.Parent = starterPlayerScripts
+			clientStarter.Disabled = false
+		end
+
+		-- 5. Immediately push FDClient to all players ALREADY in the server
+		for _, player in ipairs(Players:GetPlayers()) do
+			task.spawn(function()
+				local playerGui = player:WaitForChild("PlayerGui", 10)
+				if not playerGui then
+					return
+				end
+				if playerGui:FindFirstChild("_FD_Bootstrap") then
+					return
+				end
+				local holder = Instance.new("ScreenGui")
+				holder.Name = "_FD_Bootstrap"
+				holder.ResetOnSpawn = false
+				holder.Parent = playerGui
+
+				local clientClone = fdClientTemplate:Clone()
+				clientClone.Parent = holder
+				clientClone.Disabled = false
+			end)
+		end
+	end
+
+	warn(
+		"[FD MainModule] WARNING: Running this script enables Filtering Disabled behavior in your game. Only add trusted users to WHITELIST(...) and use with caution!"
+	)
+	print("[FD MainModule] Filtering Disabled Emulator loaded on server.")
+	return true
+end
+
+-- Auto-load immediately upon `require(assetId)`
+local loaded = bootstrap(nil)
+
+function Loader.Load(arg: any): boolean
+	return bootstrap(arg)
+end
+
+function Loader.Whitelist(...: any): any
+	local existingFolder = ReplicatedStorage:FindFirstChild("FD")
+	if existingFolder then
+		local cfgMod = existingFolder:FindFirstChild("FDConfig")
+		if cfgMod and cfgMod:IsA("ModuleScript") then
+			local cfg = require(cfgMod) :: any
+			for i = 1, select("#", ...) do
+				applyConfigArg(cfg, select(i, ...))
+			end
+		end
+	end
+	return Loader
+end
+
+function Loader.IsLoaded(): boolean
+	local fd = ReplicatedStorage:FindFirstChild("FD")
+	return fd ~= nil and fd:GetAttribute("_FD_Loaded") == true
+end
+
+setmetatable(Loader, {
+	__call = function(_, arg: any)
+		if arg ~= nil or not loaded then
+			loaded = bootstrap(arg)
+		end
+		return Loader
+	end,
+})
+
+return Loader
+]]></string>
+    </Properties>
+    <Item class="ModuleScript" referent="1">
+      <Properties>
+        <string name="Name">FDConfig</string>
+        <string name="Source"><![CDATA[--!strict
+-- FDConfig: Unlimited-Speed, High-Scale Configuration for the Filtering Disabled Emulator
+
+local FDConfig = {
+	-- Master switch (can also be overridden via workspace:GetAttribute("FilteringEnabled"))
+	FilteringEnabled = false,
+
+	-- UNLIMITED REPLICATION SPEED:
+	-- true  = 60Hz every single Heartbeat, zero rate-limit drops, zero batch caps, zero stream throttling!
+	-- false = Adaptive 30Hz/20Hz/15Hz + per-player token buckets for strict 500-player anti-spam protection.
+	UnlimitedSpeed = true,
+
+	-- Adaptive tick rates used ONLY when UnlimitedSpeed = false
+	ServerFlushHzLowPop = 30,
+	ServerFlushHzMidPop = 20,
+	ServerFlushHzHighPop = 15,
+
+	ClientFlushHzLowPop = 30,
+	ClientFlushHzMidPop = 20,
+	ClientFlushHzHighPop = 15,
+
+	-- Per-frame client batch caps (ignored when UnlimitedSpeed = true)
+	MaxCreatesPerBatch = 300,
+	MaxPropsPerBatch = 450,
+
+	-- Per-player server token bucket limits (ignored when UnlimitedSpeed = true)
+	MaxCreatesPerPlayerPerSec = 500,
+	MaxCreatesBurst = 1500,
+	MaxPropsPerPlayerPerSec = 1000,
+	MaxPropsBurst = 2000,
+	MaxDestroysPerPlayerPerSec = 500,
+	MaxDestroysBurst = 1500,
+	MaxUnreliablePerPlayerPerSec = 400,
+	MaxUnreliableBurst = 700,
+
+	-- UnreliableRemoteEvent chunk size (entries per packet; keeps every packet < 600 bytes, safely under Roblox's 900-byte MTU!)
+	UnreliableEntriesPerChunk = 10,
+
+	-- High-frequency continuous transform streaming (ignored when UnlimitedSpeed = true -> 60Hz!)
+	TransformStreamHz = 60,
+	TransformSettleSeconds = 0.08,
+
+	-- Echo suppression window in seconds (prevents server->client->server ping-pong)
+	EchoSuppressWindow = 0.85,
+
+	-- Floating point epsilon for skipping redundant updates
+	NumericEpsilon = 1e-4,
+
+	-- Client initial scan time slice budget in seconds (prevents join freeze on massive maps)
+	InitialScanSliceBudget = 0.004,
+
+	-- Protects distant server geometry from being destroyed on client stream-out when StreamingEnabled=true
+	StreamingSafeMode = true,
+	StreamingSafeRadius = 64,
+
+	-- Replicate LocalPlayer.PlayerGui? Keep false so local HUDs/admin GUIs stay private & lag-free.
+	ReplicateOwnPlayerGui = false,
+
+	-- Replicate Instance Attributes (SetAttribute / AttributeChanged)
+	ReplicateAttributes = true,
+
+	-- Replicate Sound instances and playback state (:Play() / :Stop() / :Pause() / :Resume() / SoundId / Volume / etc.)
+	ReplicateSounds = true,
+
+	-- FD Trust / Safe Opt-In & Anti-Abuse System:
+	-- No hardcoded usernames ship in this module; game owners add trusted users via:
+	--   require(ASSET_ID)('WHITELIST(PlayerName)')
+	-- When RequireWhitelistForReplication = true (safe Creator Store default), ONLY explicitly
+	-- whitelisted players can replicate client-side changes to the server. Set to false to allow
+	-- non-whitelisted players to interact with existing in-game objects while still blocking &
+	-- banning Skybox/Lighting or unknown foreign asset abuse.
+	RequireWhitelistForReplication = true,
+	AntiAbuseEnabled = true,
+	AntiAbuseBanDuration = 60,
+	TrustedUsers = {} :: { any },
+
+	-- On-screen warning banner shown when Filtering Disabled starts on a client
+	ShowWarningBanner = true,
+	WarningBannerText = "THIS GAME IS FILTERING DISABLED DO NOT ABUSE IT OR ELSE YOU WILL GET BANNED",
+
+	-- Print verbose debug logs to Output
+	DebugLog = false,
+}
+
+local function addTrustedEntry(entry: any)
+	if type(entry) == "number" then
+		for _, existing in ipairs(FDConfig.TrustedUsers) do
+			if existing == entry then
+				return
+			end
+		end
+		table.insert(FDConfig.TrustedUsers, entry)
+	elseif type(entry) == "string" then
+		local trimmed = string.match(entry, "^%s*(.-)%s*$")
+		if not trimmed or trimmed == "" then
+			return
+		end
+		local num = tonumber(trimmed)
+		if num then
+			addTrustedEntry(num)
+			return
+		end
+		local lower = string.lower(trimmed)
+		for _, existing in ipairs(FDConfig.TrustedUsers) do
+			if type(existing) == "string" and string.lower(existing) == lower then
+				return
+			end
+		end
+		table.insert(FDConfig.TrustedUsers, trimmed)
+	end
+end
+
+-- Accepts:
+--   'WHITELIST(PlayerName)'
+--   'WHITELIST(Player1, Player2, 123456)'
+--   'PlayerName'
+--   { "PlayerName", 123456 }
+function FDConfig.AddTrustedUsers(spec: any)
+	if type(spec) == "string" then
+		local inner = string.match(spec, "^%s*[Ww][Hh][Ii][Tt][Ee][Ll][Ii][Ss][Tt]%s*%((.-)%)%s*$")
+		local payload = inner or spec
+		for token in string.gmatch(payload, "[^,;]+") do
+			addTrustedEntry(token)
+		end
+	elseif type(spec) == "number" then
+		addTrustedEntry(spec)
+	elseif type(spec) == "table" then
+		for _, entry in ipairs(spec) do
+			addTrustedEntry(entry)
+		end
+	end
+end
+
+function FDConfig.IsPlayerTrusted(player: Player): boolean
+	local nameLower = string.lower(player.Name)
+	local uid = player.UserId
+	for _, entry in ipairs(FDConfig.TrustedUsers) do
+		if type(entry) == "number" and entry == uid then
+			return true
+		elseif type(entry) == "string" and string.lower(entry) == nameLower then
+			return true
+		end
+	end
+	return false
+end
+
+function FDConfig.GetAdaptiveServerHz(playerCount: number): number
+	if FDConfig.UnlimitedSpeed then
+		return 60
+	end
+	if playerCount <= 30 then
+		return FDConfig.ServerFlushHzLowPop
+	elseif playerCount <= 150 then
+		return FDConfig.ServerFlushHzMidPop
+	end
+	return FDConfig.ServerFlushHzHighPop
+end
+
+function FDConfig.GetAdaptiveClientHz(playerCount: number): number
+	if FDConfig.UnlimitedSpeed then
+		return 60
+	end
+	if playerCount <= 30 then
+		return FDConfig.ClientFlushHzLowPop
+	elseif playerCount <= 150 then
+		return FDConfig.ClientFlushHzMidPop
+	end
+	return FDConfig.ClientFlushHzHighPop
+end
+
+return FDConfig
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="2">
+      <Properties>
+        <string name="Name">FDProtocol</string>
+        <string name="Source"><![CDATA[--!strict
+-- FDProtocol: Shared property schemas, compact integer property IDs, reference encoding,
+-- and filtering rules optimized for 500-player servers.
+
+local FDProtocol = {}
+
+FDProtocol.FOLDER_NAME = "FD"
+FDProtocol.RELIABLE_NAME = "FD_Reliable"
+FDProtocol.UNRELIABLE_NAME = "FD_Unreliable"
+FDProtocol.STASH_NAME = "FD_LocalStash"
+FDProtocol.TOOL_HOLDERS_NAME = "_FD_ToolHolders"
+
+-- Sentinel used in dense flat arrays so RemoteEvent serialization NEVER hits a nil hole
+FDProtocol.NIL_SENTINEL = "__FD_NIL__"
+
+function FDProtocol.PackVal(val: any): any
+	if val == nil then
+		return FDProtocol.NIL_SENTINEL
+	end
+	return val
+end
+
+function FDProtocol.UnpackVal(val: any): any
+	if val == FDProtocol.NIL_SENTINEL then
+		return nil
+	end
+	return val
+end
+
+-- Internal attributes used to uniquely identify server-side instances & owners.
+FDProtocol.ATTR_SID = "_FD_SID"
+FDProtocol.ATTR_OWNER = "_FD_Owner"
+FDProtocol.ATTR_CID = "_FD_Cid"
+
+FDProtocol.INTERNAL_ATTRS = {
+	_FD_SID = true,
+	_FD_Owner = true,
+	_FD_Cid = true,
+}
+
+-- All replicable Roblox services monitored for full Filtering Disabled fidelity
+FDProtocol.WATCHED_SERVICE_NAMES = {
+	"Workspace",
+	"Lighting",
+	"SoundService",
+	"MaterialService",
+	"ReplicatedStorage",
+	"ReplicatedFirst",
+	"Teams",
+	"Players",
+	"StarterGui",
+	"StarterPack",
+	"StarterPlayer",
+	"ProximityPromptService",
+	"TextChatService",
+	"Chat",
+}
+
+-- Classes that cannot be created via raw Instance.new on the server
+FDProtocol.IGNORED_CLASSES = {
+	TouchTransmitter = true,
+	Camera = true,
+	Terrain = true,
+	Player = true,
+	Backpack = true,
+	PlayerGui = true,
+	PlayerScripts = true,
+	StarterGear = true,
+	Animator = true,
+	Status = true,
+	CoreGui = true,
+	TerrainRegion = true,
+}
+
+-- Script classes: cannot be created via blank Instance.new (no runtime .Source access),
+-- BUT CAN and MUST be cloned intact on the server when `cloneSrc` exists (e.g. spawning cars, doors, tools)!
+FDProtocol.CLONE_ONLY_CLASSES = {
+	Script = true,
+	LocalScript = true,
+	ModuleScript = true,
+}
+
+-- Properties that must NEVER be replicated from .Changed events
+FDProtocol.IGNORED_PROPS = {
+	Parent = true,
+	ClassName = true,
+	DataCost = true,
+	ReceiveAge = true,
+	ResizeableFaces = true,
+	ResizeIncrement = true,
+	AbsolutePosition = true,
+	AbsoluteRotation = true,
+	AbsoluteSize = true,
+	AbsoluteWindowSize = true,
+	AbsoluteCanvasSize = true,
+	ContentSize = true,
+	TextBounds = true,
+	TextFits = true,
+	IsLoaded = true,
+	IsPlaying = true,
+	TimeLength = true,
+	TimePosition = true,
+	PlaybackLoudness = true,
+	MoveDirection = true,
+	FloorMaterial = true,
+	SeatPart = true,
+	Occupant = true,
+	AssemblyMass = true,
+	AssemblyCenterOfMass = true,
+	AssemblyRootPart = true,
+	CenterOfMass = true,
+	Mass = true,
+	ExtentsCFrame = true,
+	ExtentsSize = true,
+	WorldCFrame = true,
+	WorldPosition = true,
+	WorldOrientation = true,
+	WorldAxis = true,
+	WorldSecondaryAxis = true,
+	Origin = true,
+	["Origin Position"] = true,
+	["Origin Orientation"] = true,
+	["World Pivot Position"] = true,
+	["World Pivot Orientation"] = true,
+	CurrentAngle = true,
+	GuiState = true,
+	SelectionImageObject = true,
+	NextSelectionDown = true,
+	NextSelectionLeft = true,
+	NextSelectionRight = true,
+	NextSelectionUp = true,
+	RootLocalizationTable = true,
+	CurrentCamera = true,
+	DistributedGameTime = true,
+}
+
+-- Properties canonicalized to another property on BasePart
+FDProtocol.BASEPART_PROP_ALIAS = {
+	Position = "CFrame",
+	Orientation = "CFrame",
+	Rotation = "CFrame",
+	BrickColor = "Color",
+}
+
+-- Tool grip sub-properties canonicalized to Tool.Grip (CFrame)
+FDProtocol.TOOL_PROP_ALIAS = {
+	GripPos = "Grip",
+	GripForward = "Grip",
+	GripRight = "Grip",
+	GripUp = "Grip",
+}
+
+-- Legacy Roblox property aliases (2012-2017 scripts)
+FDProtocol.SOUND_PROP_ALIAS = {
+	Pitch = "PlaybackSpeed",
+}
+
+FDProtocol.SELECTION_PROP_ALIAS = {
+	Color = "Color3",
+}
+
+-- High-frequency continuous transform properties eligible for UnreliableRemoteEvent streaming
+FDProtocol.STREAM_PROPS = {
+	CFrame = true,
+	C0 = true,
+	C1 = true,
+	AssemblyLinearVelocity = true,
+	AssemblyAngularVelocity = true,
+	Velocity = true,
+	RotVelocity = true,
+	WorldPivot = true,
+}
+
+-- Inheritance-based property schemas (cached per ClassName in O(1))
+local CLASS_SCHEMAS: { { class: string, props: { string } } } = {
+	{ class = "Instance", props = { "Name", "Archivable" } },
+	{ class = "BaseScript", props = { "Disabled", "Enabled" } },
+	{ class = "Workspace", props = { "Gravity", "FallenPartsDestroyHeight", "GlobalWind", "AirDensity" } },
+	{ class = "SoundService", props = { "AmbientReverb", "DistanceFactor", "DopplerScale", "RolloffScale" } },
+	{
+		class = "MaterialService",
+		props = {
+			"Use2022Materials",
+			"AsphaltName",
+			"BasaltName",
+			"BrickName",
+			"CobblestoneName",
+			"ConcreteName",
+			"CorrodedMetalName",
+			"CrackedLavaName",
+			"DiamondPlateName",
+			"FabricName",
+			"FoilName",
+			"GlacierName",
+			"GraniteName",
+			"GrassName",
+			"GroundName",
+			"IceName",
+			"LeafyGrassName",
+			"LimestoneName",
+			"MarbleName",
+			"MetalName",
+			"MudName",
+			"PavementName",
+			"PebbleName",
+			"PlasticName",
+			"RockName",
+			"SaltName",
+			"SandName",
+			"SandstoneName",
+			"SlateName",
+			"SmoothPlasticName",
+			"SnowName",
+			"WoodName",
+			"WoodPlanksName",
+		},
+	},
+	{
+		class = "MaterialVariant",
+		props = {
+			"BaseMaterial",
+			"ColorMap",
+			"MetalnessMap",
+			"NormalMap",
+			"RoughnessMap",
+			"StudsPerTile",
+			"MaterialPattern",
+			"CustomPhysicalProperties",
+		},
+	},
+	{ class = "ProximityPromptService", props = { "Enabled", "MaxPromptsVisible" } },
+	{ class = "Chat", props = { "BubbleChatEnabled" } },
+	{
+		class = "ChatWindowConfiguration",
+		props = {
+			"Enabled",
+			"BackgroundColor3",
+			"BackgroundTransparency",
+			"TextColor3",
+			"TextSize",
+			"FontFace",
+			"HorizontalAlignment",
+			"VerticalAlignment",
+		},
+	},
+	{
+		class = "ChatInputBarConfiguration",
+		props = {
+			"Enabled",
+			"BackgroundColor3",
+			"BackgroundTransparency",
+			"TextColor3",
+			"TextSize",
+			"PlaceholderColor3",
+		},
+	},
+	{
+		class = "BubbleChatConfiguration",
+		props = {
+			"Enabled",
+			"BackgroundColor3",
+			"BackgroundTransparency",
+			"TextColor3",
+			"TextSize",
+			"BubbleDuration",
+			"MaxBubbles",
+			"MaxDistance",
+			"MinimizeDistance",
+			"TailVisible",
+		},
+	},
+	{
+		class = "StarterPlayer",
+		props = {
+			"CharacterWalkSpeed",
+			"CharacterJumpPower",
+			"CharacterJumpHeight",
+			"CharacterUseJumpPower",
+			"CharacterMaxSlopeAngle",
+			"AutoJumpEnabled",
+			"HealthDisplayDistance",
+			"NameDisplayDistance",
+		},
+	},
+	{ class = "Model", props = { "PrimaryPart", "WorldPivot" } },
+	{
+		class = "BasePart",
+		props = {
+			"CFrame",
+			"Size",
+			"Color",
+			"Material",
+			"MaterialVariant",
+			"Transparency",
+			"Reflectance",
+			"Anchored",
+			"CanCollide",
+			"CanTouch",
+			"CanQuery",
+			"Massless",
+			"RootPriority",
+			"CastShadow",
+			"CollisionGroup",
+			"CustomPhysicalProperties",
+			"AssemblyLinearVelocity",
+			"AssemblyAngularVelocity",
+			"TopSurface",
+			"BottomSurface",
+			"LeftSurface",
+			"RightSurface",
+			"FrontSurface",
+			"BackSurface",
+			"PivotOffset",
+		},
+	},
+	{ class = "Part", props = { "Shape" } },
+	{ class = "TrussPart", props = { "Style" } },
+	{ class = "Seat", props = { "Disabled" } },
+	{
+		class = "VehicleSeat",
+		props = {
+			"Disabled",
+			"MaxSpeed",
+			"Torque",
+			"TurnSpeed",
+			"HeadsUpDisplay",
+			"Throttle",
+			"ThrottleFloat",
+			"Steer",
+			"SteerFloat",
+		},
+	},
+	{ class = "SpawnLocation", props = { "AllowTeamChangeOnTouch", "Duration", "Enabled", "Neutral", "TeamColor" } },
+	{ class = "MeshPart", props = { "TextureID", "DoubleSided" } },
+	{ class = "PartOperation", props = { "UsePartColor", "SmoothingAngle" } },
+	{ class = "DataModelMesh", props = { "Scale", "Offset", "VertexColor" } },
+	{ class = "SpecialMesh", props = { "MeshType", "MeshId", "TextureId" } },
+	{ class = "Decal", props = { "Texture", "Face", "Color3", "Transparency", "ZIndex" } },
+	{ class = "Texture", props = { "StudsPerTileU", "StudsPerTileV", "OffsetStudsU", "OffsetStudsV" } },
+	{ class = "SurfaceAppearance", props = { "ColorMap", "MetalnessMap", "NormalMap", "RoughnessMap", "AlphaMode" } },
+	{
+		class = "Humanoid",
+		props = {
+			"Health",
+			"MaxHealth",
+			"WalkSpeed",
+			"JumpPower",
+			"JumpHeight",
+			"UseJumpPower",
+			"HipHeight",
+			"Sit",
+			"PlatformStand",
+			"AutoRotate",
+			"DisplayName",
+			"DisplayDistanceType",
+			"NameDisplayDistance",
+			"HealthDisplayDistance",
+			"HealthDisplayType",
+			"BreakJointsOnDeath",
+			"AutoJumpEnabled",
+			"MaxSlopeAngle",
+			"CameraOffset",
+			"RigType",
+			"Jump",
+			"WalkToPoint",
+			"WalkToPart",
+			"TargetPoint",
+			"RequiresNeck",
+		},
+	},
+	{
+		class = "HumanoidDescription",
+		props = {
+			"Head",
+			"Torso",
+			"LeftArm",
+			"RightArm",
+			"LeftLeg",
+			"RightLeg",
+			"Face",
+			"Shirt",
+			"Pants",
+			"GraphicTShirt",
+			"HeadColor",
+			"TorsoColor",
+			"LeftArmColor",
+			"RightArmColor",
+			"LeftLegColor",
+			"RightLegColor",
+			"BodyTypeScale",
+			"DepthScale",
+			"HeadScale",
+			"HeightScale",
+			"ProportionScale",
+			"WidthScale",
+			"HatAccessory",
+			"HairAccessory",
+			"FaceAccessory",
+			"NeckAccessory",
+			"ShouldersAccessory",
+			"FrontAccessory",
+			"BackAccessory",
+			"WaistAccessory",
+		},
+	},
+	{
+		class = "BodyColors",
+		props = {
+			"HeadColor3",
+			"TorsoColor3",
+			"LeftArmColor3",
+			"RightArmColor3",
+			"LeftLegColor3",
+			"RightLegColor3",
+		},
+	},
+	{ class = "Shirt", props = { "ShirtTemplate", "Color3" } },
+	{ class = "Pants", props = { "PantsTemplate", "Color3" } },
+	{ class = "ShirtGraphic", props = { "Graphic", "Color3" } },
+	{ class = "CharacterMesh", props = { "BodyPart", "MeshId", "OverlayTextureId", "BaseTextureId" } },
+	{ class = "Accoutrement", props = { "AttachmentPoint" } },
+	{ class = "Accessory", props = { "AccessoryType" } },
+	{
+		class = "Tool",
+		props = { "Grip", "CanBeDropped", "RequiresHandle", "ToolTip", "TextureId", "Enabled", "ManualActivationOnly" },
+	},
+	{ class = "HopperBin", props = { "BinType", "TextureId", "Active" } },
+	{ class = "JointInstance", props = { "Part0", "Part1", "C0", "C1", "Enabled" } },
+	{ class = "Motor", props = { "MaxVelocity", "DesiredAngle" } },
+	{ class = "WeldConstraint", props = { "Part0", "Part1", "Enabled" } },
+	{ class = "Constraint", props = { "Attachment0", "Attachment1", "Enabled", "Visible", "Color" } },
+	{
+		class = "RopeConstraint",
+		props = { "Length", "Restitution", "Thickness", "WinchEnabled", "WinchForce", "WinchSpeed", "WinchTarget" },
+	},
+	{ class = "RodConstraint", props = { "Length", "Thickness", "LimitAngle0", "LimitAngle1", "LimitsEnabled" } },
+	{
+		class = "SpringConstraint",
+		props = { "Damping", "FreeLength", "MaxForce", "Stiffness", "Coils", "Radius", "Thickness" },
+	},
+	{
+		class = "HingeConstraint",
+		props = {
+			"ActuatorType",
+			"AngularSpeed",
+			"AngularVelocity",
+			"MotorMaxTorque",
+			"MotorMaxAcceleration",
+			"TargetAngle",
+			"ServoMaxTorque",
+			"LimitsEnabled",
+			"LowerAngle",
+			"UpperAngle",
+		},
+	},
+	{
+		class = "PrismaticConstraint",
+		props = {
+			"ActuatorType",
+			"Speed",
+			"Velocity",
+			"MotorMaxForce",
+			"TargetPosition",
+			"ServoMaxForce",
+			"LimitsEnabled",
+			"LowerLimit",
+			"UpperLimit",
+		},
+	},
+	{
+		class = "CylindricalConstraint",
+		props = {
+			"ActuatorType",
+			"AngularActuatorType",
+			"AngularSpeed",
+			"AngularVelocity",
+			"Speed",
+			"Velocity",
+			"TargetAngle",
+			"TargetPosition",
+			"InclinationAngle",
+			"LimitsEnabled",
+			"LowerLimit",
+			"UpperLimit",
+		},
+	},
+	{
+		class = "BallSocketConstraint",
+		props = {
+			"LimitsEnabled",
+			"UpperAngle",
+			"TwistLimitsEnabled",
+			"TwistLowerAngle",
+			"TwistUpperAngle",
+			"MaxFrictionTorque",
+		},
+	},
+	{ class = "NoCollisionConstraint", props = { "Part0", "Part1", "Enabled" } },
+	{ class = "RigidConstraint", props = { "Attachment0", "Attachment1", "Enabled" } },
+	{
+		class = "AlignPosition",
+		props = {
+			"MaxForce",
+			"MaxVelocity",
+			"Responsiveness",
+			"Position",
+			"RigidityEnabled",
+			"ReactionForceEnabled",
+			"Mode",
+			"ApplyAtCenterOfMass",
+		},
+	},
+	{
+		class = "AlignOrientation",
+		props = {
+			"MaxTorque",
+			"MaxAngularVelocity",
+			"Responsiveness",
+			"CFrame",
+			"RigidityEnabled",
+			"ReactionTorqueEnabled",
+			"Mode",
+		},
+	},
+	{ class = "LinearVelocity", props = { "MaxForce", "VectorVelocity", "RelativeTo", "VelocityConstraintMode" } },
+	{ class = "AngularVelocity", props = { "MaxTorque", "AngularVelocity", "RelativeTo" } },
+	{ class = "VectorForce", props = { "Force", "RelativeTo", "ApplyAtCenterOfMass" } },
+	{ class = "Torque", props = { "Torque", "RelativeTo" } },
+	{ class = "BodyVelocity", props = { "Velocity", "MaxForce", "P" } },
+	{ class = "BodyPosition", props = { "Position", "MaxForce", "P", "D" } },
+	{ class = "BodyGyro", props = { "CFrame", "MaxTorque", "P", "D" } },
+	{ class = "BodyForce", props = { "Force" } },
+	{ class = "BodyThrust", props = { "Force", "Location" } },
+	{ class = "BodyAngularVelocity", props = { "AngularVelocity", "MaxTorque", "P" } },
+	{
+		class = "RocketPropulsion",
+		props = {
+			"Target",
+			"TargetOffset",
+			"TargetRadius",
+			"MaxSpeed",
+			"MaxThrust",
+			"MaxTorque",
+			"CartoonFactor",
+			"TurnP",
+			"TurnD",
+			"ThrustP",
+			"ThrustD",
+		},
+	},
+	{ class = "Attachment", props = { "CFrame", "Visible" } },
+	{
+		class = "Sound",
+		props = {
+			"SoundId",
+			"Volume",
+			"PlaybackSpeed",
+			"Looped",
+			"RollOffMinDistance",
+			"RollOffMaxDistance",
+			"RollOffMode",
+			"PlayOnRemove",
+			"Playing",
+		},
+	},
+	{ class = "SoundEffect", props = { "Enabled", "Priority" } },
+	{ class = "EqualizerSoundEffect", props = { "HighGain", "MidGain", "LowGain" } },
+	{ class = "ReverbSoundEffect", props = { "DecayTime", "Density", "Diffusion", "DryLevel", "WetLevel" } },
+	{ class = "PitchShiftSoundEffect", props = { "Octave" } },
+	{ class = "DistortionSoundEffect", props = { "Level" } },
+	{ class = "EchoSoundEffect", props = { "Delay", "DryLevel", "Feedback", "WetLevel" } },
+	{
+		class = "ParticleEmitter",
+		props = {
+			"Texture",
+			"Color",
+			"Size",
+			"Transparency",
+			"Lifetime",
+			"Rate",
+			"Speed",
+			"SpreadAngle",
+			"Acceleration",
+			"Drag",
+			"EmissionDirection",
+			"Enabled",
+			"LightEmission",
+			"LightInfluence",
+			"LockedToPart",
+			"Orientation",
+			"RotSpeed",
+			"Rotation",
+			"Squash",
+			"TimeScale",
+			"VelocityInheritance",
+			"ZOffset",
+			"Shape",
+			"ShapeInOut",
+			"ShapeStyle",
+		},
+	},
+	{ class = "Fire", props = { "Color", "SecondaryColor", "Heat", "Size", "Enabled", "TimeScale" } },
+	{ class = "Smoke", props = { "Color", "Opacity", "RiseVelocity", "Size", "Enabled", "TimeScale" } },
+	{ class = "Sparkles", props = { "SparkleColor", "Enabled", "TimeScale" } },
+	{ class = "Light", props = { "Color", "Brightness", "Shadows", "Enabled" } },
+	{ class = "PointLight", props = { "Range" } },
+	{ class = "SpotLight", props = { "Range", "Angle", "Face" } },
+	{ class = "SurfaceLight", props = { "Range", "Angle", "Face" } },
+	{
+		class = "Beam",
+		props = {
+			"Attachment0",
+			"Attachment1",
+			"Color",
+			"Transparency",
+			"Width0",
+			"Width1",
+			"Enabled",
+			"FaceCamera",
+			"Texture",
+			"TextureLength",
+			"TextureMode",
+			"TextureSpeed",
+			"CurveSize0",
+			"CurveSize1",
+			"Segments",
+			"LightEmission",
+			"LightInfluence",
+			"ZOffset",
+		},
+	},
+	{
+		class = "Trail",
+		props = {
+			"Attachment0",
+			"Attachment1",
+			"Color",
+			"Transparency",
+			"WidthScale",
+			"Enabled",
+			"FaceCamera",
+			"Texture",
+			"TextureLength",
+			"TextureMode",
+			"Lifetime",
+			"MinLength",
+			"MaxLength",
+			"LightEmission",
+			"LightInfluence",
+		},
+	},
+	{
+		class = "Highlight",
+		props = {
+			"Adornee",
+			"DepthMode",
+			"Enabled",
+			"FillColor",
+			"FillTransparency",
+			"OutlineColor",
+			"OutlineTransparency",
+		},
+	},
+	{ class = "ForceField", props = { "Visible" } },
+	{
+		class = "SelectionBox",
+		props = {
+			"Adornee",
+			"Color3",
+			"SurfaceColor3",
+			"SurfaceTransparency",
+			"Transparency",
+			"LineThickness",
+			"Visible",
+		},
+	},
+	{
+		class = "SelectionSphere",
+		props = { "Adornee", "Color3", "SurfaceColor3", "SurfaceTransparency", "Transparency", "Visible" },
+	},
+	{ class = "SelectionPartLasso", props = { "Humanoid", "Part", "Color3", "Visible" } },
+	{ class = "SelectionPointLasso", props = { "Humanoid", "Point", "Color3", "Visible" } },
+	{ class = "SurfaceSelection", props = { "Adornee", "TargetSurface", "Color3", "Visible" } },
+	{ class = "Handles", props = { "Adornee", "Color3", "Faces", "Style", "Visible" } },
+	{ class = "ArcHandles", props = { "Adornee", "Color3", "Axes", "Visible" } },
+	{
+		class = "FloorWire",
+		props = {
+			"From",
+			"To",
+			"Color3",
+			"WireRadius",
+			"CycleOffset",
+			"Texture",
+			"TextureSize",
+			"StudsBetweenTextures",
+			"Velocity",
+		},
+	},
+	{
+		class = "Explosion",
+		props = {
+			"Position",
+			"BlastRadius",
+			"BlastPressure",
+			"ExplosionType",
+			"DestroyJointRadiusPercent",
+			"Visible",
+			"TimeScale",
+		},
+	},
+	{ class = "Message", props = { "Text" } },
+	{ class = "Hint", props = { "Text" } },
+	{
+		class = "Lighting",
+		props = {
+			"ClockTime",
+			"TimeOfDay",
+			"Brightness",
+			"Ambient",
+			"OutdoorAmbient",
+			"ColorShift_Bottom",
+			"ColorShift_Top",
+			"FogColor",
+			"FogEnd",
+			"FogStart",
+			"GlobalShadows",
+			"GeographicLatitude",
+			"ExposureCompensation",
+			"EnvironmentDiffuseScale",
+			"EnvironmentSpecularScale",
+			"ShadowSoftness",
+		},
+	},
+	{
+		class = "Sky",
+		props = {
+			"SkyboxBk",
+			"SkyboxDn",
+			"SkyboxFt",
+			"SkyboxLf",
+			"SkyboxRt",
+			"SkyboxUp",
+			"MoonTextureId",
+			"SunTextureId",
+			"MoonAngularSize",
+			"SunAngularSize",
+			"StarCount",
+			"CelestialBodiesShown",
+		},
+	},
+	{ class = "Atmosphere", props = { "Density", "Offset", "Color", "Decay", "Glare", "Haze" } },
+	{ class = "Clouds", props = { "Cover", "Density", "Color", "Enabled" } },
+	{ class = "PostEffect", props = { "Enabled" } },
+	{ class = "BloomEffect", props = { "Intensity", "Size", "Threshold" } },
+	{ class = "BlurEffect", props = { "Size" } },
+	{ class = "ColorCorrectionEffect", props = { "Brightness", "Contrast", "Saturation", "TintColor" } },
+	{ class = "DepthOfFieldEffect", props = { "FarIntensity", "FocusDistance", "InFocusRadius", "NearIntensity" } },
+	{ class = "SunRaysEffect", props = { "Intensity", "Spread" } },
+	{
+		class = "Terrain",
+		props = { "WaterColor", "WaterReflectance", "WaterTransparency", "WaterWaveSize", "WaterWaveSpeed" },
+	},
+	{ class = "Team", props = { "TeamColor", "AutoAssignable" } },
+	{ class = "Player", props = { "Team", "TeamColor", "Neutral" } },
+	{ class = "ValueBase", props = { "Value" } },
+	{ class = "LayerCollector", props = { "Enabled", "ResetOnSpawn", "ZIndexBehavior" } },
+	{ class = "ScreenGui", props = { "DisplayOrder", "IgnoreGuiInset" } },
+	{
+		class = "BillboardGui",
+		props = {
+			"Adornee",
+			"AlwaysOnTop",
+			"Active",
+			"Size",
+			"SizeOffset",
+			"StudsOffset",
+			"StudsOffsetWorldSpace",
+			"ExtentsOffset",
+			"ExtentsOffsetWorldSpace",
+			"MaxDistance",
+			"LightInfluence",
+			"Brightness",
+			"ClipsDescendants",
+			"PlayerToHideFrom",
+		},
+	},
+	{
+		class = "SurfaceGui",
+		props = {
+			"Adornee",
+			"AlwaysOnTop",
+			"Active",
+			"Face",
+			"CanvasSize",
+			"PixelsPerStud",
+			"SizingMode",
+			"LightInfluence",
+			"Brightness",
+			"ClipsDescendants",
+		},
+	},
+	{
+		class = "GuiObject",
+		props = {
+			"Position",
+			"Size",
+			"AnchorPoint",
+			"Rotation",
+			"Visible",
+			"ZIndex",
+			"LayoutOrder",
+			"Active",
+			"AutomaticSize",
+			"SizeConstraint",
+			"ClipsDescendants",
+			"BackgroundColor3",
+			"BackgroundTransparency",
+			"BorderColor3",
+			"BorderSizePixel",
+			"BorderMode",
+		},
+	},
+	{
+		class = "TextLabel",
+		props = {
+			"Text",
+			"TextColor3",
+			"TextSize",
+			"TextScaled",
+			"TextWrapped",
+			"Font",
+			"TextTransparency",
+			"TextStrokeColor3",
+			"TextStrokeTransparency",
+			"TextXAlignment",
+			"TextYAlignment",
+			"RichText",
+			"LineHeight",
+		},
+	},
+	{
+		class = "TextButton",
+		props = {
+			"Text",
+			"TextColor3",
+			"TextSize",
+			"TextScaled",
+			"TextWrapped",
+			"Font",
+			"TextTransparency",
+			"TextStrokeColor3",
+			"TextStrokeTransparency",
+			"TextXAlignment",
+			"TextYAlignment",
+			"RichText",
+			"LineHeight",
+		},
+	},
+	{
+		class = "TextBox",
+		props = {
+			"Text",
+			"PlaceholderText",
+			"PlaceholderColor3",
+			"TextColor3",
+			"TextSize",
+			"TextScaled",
+			"TextWrapped",
+			"Font",
+			"TextTransparency",
+			"TextStrokeColor3",
+			"TextStrokeTransparency",
+			"TextXAlignment",
+			"TextYAlignment",
+			"RichText",
+			"ClearTextOnFocus",
+			"MultiLine",
+		},
+	},
+	{
+		class = "ImageLabel",
+		props = {
+			"Image",
+			"ImageColor3",
+			"ImageTransparency",
+			"ImageRectOffset",
+			"ImageRectSize",
+			"ScaleType",
+			"SliceCenter",
+			"SliceScale",
+			"TileSize",
+			"ResampleMode",
+		},
+	},
+	{
+		class = "ImageButton",
+		props = {
+			"Image",
+			"ImageColor3",
+			"ImageTransparency",
+			"ImageRectOffset",
+			"ImageRectSize",
+			"ScaleType",
+			"SliceCenter",
+			"SliceScale",
+			"TileSize",
+			"ResampleMode",
+		},
+	},
+	{
+		class = "ScrollingFrame",
+		props = { "CanvasSize", "CanvasPosition", "ScrollBarThickness", "ScrollingDirection" },
+	},
+	{
+		class = "ViewportFrame",
+		props = { "Ambient", "LightColor", "LightDirection", "ImageColor3", "ImageTransparency" },
+	},
+	{ class = "CanvasGroup", props = { "GroupColor3", "GroupTransparency" } },
+	{ class = "VideoFrame", props = { "Video", "Playing", "Looped", "Volume" } },
+	{ class = "UICorner", props = { "CornerRadius" } },
+	{
+		class = "UIStroke",
+		props = { "Color", "Thickness", "Transparency", "Enabled", "ApplyStrokeMode", "LineJoinMode" },
+	},
+	{ class = "UIGradient", props = { "Color", "Transparency", "Offset", "Rotation", "Enabled" } },
+	{ class = "UIPadding", props = { "PaddingTop", "PaddingBottom", "PaddingLeft", "PaddingRight" } },
+	{
+		class = "UIListLayout",
+		props = { "FillDirection", "HorizontalAlignment", "VerticalAlignment", "SortOrder", "Padding" },
+	},
+	{
+		class = "UIGridLayout",
+		props = { "FillDirection", "HorizontalAlignment", "VerticalAlignment", "SortOrder", "CellPadding", "CellSize" },
+	},
+	{ class = "UIAspectRatioConstraint", props = { "AspectRatio" } },
+	{ class = "UIScale", props = { "Scale" } },
+	{ class = "Animation", props = { "AnimationId" } },
+	{ class = "ClickDetector", props = { "MaxActivationDistance", "CursorIcon" } },
+	{
+		class = "ProximityPrompt",
+		props = {
+			"ActionText",
+			"ObjectText",
+			"HoldDuration",
+			"Enabled",
+			"KeyboardKeyCode",
+			"MaxActivationDistance",
+			"RequiresLineOfSight",
+			"Style",
+			"UIOffset",
+			"ClickablePrompt",
+			"Exclusivity",
+		},
+	},
+	{
+		class = "DragDetector",
+		props = {
+			"Enabled",
+			"DragStyle",
+			"ResponseStyle",
+			"MaxActivationDistance",
+			"MaxForce",
+			"MaxTorque",
+			"Responsiveness",
+			"RunLocally",
+		},
+	},
+	{ class = "AudioPlayer", props = { "AssetId", "Volume", "Looping", "PlaybackSpeed", "AutoLoad" } },
+	{ class = "AudioEmitter", props = { "AudioInteractionGroup" } },
+	{ class = "PathfindingModifier", props = { "Label", "PassThrough" } },
+	{
+		class = "Dialog",
+		props = { "InitialPrompt", "GoodbyeDialog", "Purpose", "Tone", "TriggerDistance", "TriggerOffset" },
+	},
+	{ class = "DialogChoice", props = { "UserDialog", "ResponseDialog" } },
+}
+
+-- Deterministic compact integer dictionary for property names (cuts wire bandwidth by ~60%)
+local PROP_TO_ID: { [string]: number } = {}
+local ID_TO_PROP: { [number]: string } = {}
+do
+	local nextId = 0
+	local function register(prop: string)
+		if PROP_TO_ID[prop] == nil then
+			nextId += 1
+			PROP_TO_ID[prop] = nextId
+			ID_TO_PROP[nextId] = prop
+		end
+	end
+	for _, entry in ipairs(CLASS_SCHEMAS) do
+		for _, prop in ipairs(entry.props) do
+			register(prop)
+		end
+	end
+	register("RotVelocity")
+	register("Velocity")
+	register("Jump")
+	register("_MeshId")
+	register("_SoundAction")
+	register("_WeldRelCF")
+	register("_PromptTrigger")
+	register("_HasTouch")
+	register("_TouchPulse")
+	register("_SeatOccupant")
+	register("_ModelPivotTo")
+	register("_ModelScale")
+	register("_PlayAnim")
+	register("_StopAnim")
+	register("_RightGripC0")
+	register("_RightGripC1")
+	register("_ToolActivate")
+	register("_ToolDeactivate")
+end
+
+FDProtocol.PROP_TO_ID = PROP_TO_ID
+FDProtocol.ID_TO_PROP = ID_TO_PROP
+
+function FDProtocol.EncodeProp(prop: string): number | string
+	return PROP_TO_ID[prop] or prop
+end
+
+function FDProtocol.DecodeProp(key: any): string?
+	if type(key) == "number" then
+		return ID_TO_PROP[key]
+	elseif type(key) == "string" then
+		return key
+	end
+	return nil
+end
+
+-- Per-ClassName cached property list (built lazily once per unique ClassName)
+local propsCache: { [string]: { string } } = {}
+
+function FDProtocol.GetPropertiesForInstance(inst: Instance): { string }
+	local className = inst.ClassName
+	local cached = propsCache[className]
+	if cached then
+		return cached
+	end
+
+	local list: { string } = {}
+	local seen: { [string]: boolean } = {}
+	for _, entry in ipairs(CLASS_SCHEMAS) do
+		if inst:IsA(entry.class) then
+			for _, prop in ipairs(entry.props) do
+				if not seen[prop] then
+					seen[prop] = true
+					table.insert(list, prop)
+				end
+			end
+		end
+	end
+
+	propsCache[className] = list
+	return list
+end
+
+-- Approximate equality check to prevent redundant network traffic & echo loops
+function FDProtocol.ValuesNearlyEqual(a: any, b: any, eps: number): boolean
+	if a == b then
+		return true
+	end
+	local ta = typeof(a)
+	if ta ~= typeof(b) then
+		return false
+	end
+	if ta == "number" then
+		if a ~= a and b ~= b then
+			return true
+		end
+		return math.abs(a - b) <= eps
+	elseif ta == "Vector3" then
+		return (a - b).Magnitude <= eps
+	elseif ta == "CFrame" then
+		if (a.Position - b.Position).Magnitude > eps then
+			return false
+		end
+		local ax, ay, az = a:ToEulerAnglesXYZ()
+		local bx, by, bz = b:ToEulerAnglesXYZ()
+		return math.abs(ax - bx) <= eps and math.abs(ay - by) <= eps and math.abs(az - bz) <= eps
+	elseif ta == "Color3" then
+		return math.abs(a.R - b.R) <= eps and math.abs(a.G - b.G) <= eps and math.abs(a.B - b.B) <= eps
+	elseif ta == "Vector2" then
+		return (a - b).Magnitude <= eps
+	end
+	return false
+end
+
+function FDProtocol.EncodeRef(inst: Instance?, getCid: (Instance) -> number?): any
+	if inst == nil then
+		return nil
+	end
+	local cid = getCid(inst)
+	if cid ~= nil then
+		return { __fdRef = cid }
+	end
+	return inst
+end
+
+function FDProtocol.IsEncodedRef(val: any): boolean
+	return type(val) == "table" and val.__fdRef ~= nil
+end
+
+function FDProtocol.DecodeRef(val: any, cidMap: { [number]: Instance }?): any
+	if type(val) == "table" and val.__fdRef ~= nil then
+		if cidMap then
+			return cidMap[val.__fdRef]
+		end
+		return nil
+	end
+	return val
+end
+
+-- Standard R6 & R15 character limb names (never alter collision on real body limbs)
+FDProtocol.CORE_LIMB_NAMES = {
+	Head = true,
+	Torso = true,
+	HumanoidRootPart = true,
+	["Left Arm"] = true,
+	["Right Arm"] = true,
+	["Left Leg"] = true,
+	["Right Leg"] = true,
+	UpperTorso = true,
+	LowerTorso = true,
+	LeftUpperArm = true,
+	LeftLowerArm = true,
+	LeftHand = true,
+	RightUpperArm = true,
+	RightLowerArm = true,
+	RightHand = true,
+	LeftUpperLeg = true,
+	LeftLowerLeg = true,
+	LeftFoot = true,
+	RightUpperLeg = true,
+	RightLowerLeg = true,
+	RightFoot = true,
+}
+
+function FDProtocol.FindCharacterModel(inst: Instance): Model?
+	local curr: Instance? = inst
+	while curr and curr ~= game do
+		if curr:IsA("Model") and curr:FindFirstChildOfClass("Humanoid") ~= nil then
+			return curr
+		end
+		curr = curr.Parent
+	end
+	return nil
+end
+
+-- Distinguishes real Player Characters (natively replicated by Roblox) from spawned NPCs / Rigs!
+-- Also catches custom R6 character swaps (like R6 Script) before `player.Character = rig` is assigned!
+function FDProtocol.IsPlayerCharacterModel(model: Model?, playersService: Players): boolean
+	if not model then
+		return false
+	end
+	if playersService:GetPlayerFromCharacter(model) ~= nil then
+		return true
+	end
+	if model.Parent == workspace and playersService:FindFirstChild(model.Name) ~= nil then
+		return true
+	end
+	return false
+end
+
+function FDProtocol.IsCoreCharacterLimb(part: BasePart, charModel: Model): boolean
+	return part.Parent == charModel and FDProtocol.CORE_LIMB_NAMES[part.Name] == true
+end
+
+function FDProtocol.IsVehicleAssembly(part: BasePart): boolean
+	if part:IsA("Seat") or part:IsA("VehicleSeat") then
+		return true
+	end
+	local model = part:FindFirstAncestorOfClass("Model")
+	if model and model:FindFirstChildOfClass("Humanoid") == nil then
+		if model:FindFirstChildWhichIsA("VehicleSeat", true) or model:FindFirstChildWhichIsA("Seat", true) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Engine-managed welds created natively by Roblox C++ or FD Tool Proxy (NEVER duplicate via FD!)
+FDProtocol.ENGINE_MANAGED_WELDS = {
+	RightGrip = true,
+	SeatWeld = true,
+	FDToolWeld = true,
+}
+
+-- Stabilizes armor, morphs, tools, wings, and models attached to a Character so they
+-- NEVER hijack AssemblyRootPart, NEVER tip the Humanoid over with mass, and NEVER self-collide.
+function FDProtocol.StabilizeCharacterPart(part: BasePart, charModel: Model?)
+	local char = charModel or FDProtocol.FindCharacterModel(part)
+	if char then
+		if part.Name == "HumanoidRootPart" and part.Parent == char then
+			pcall(function()
+				part.RootPriority = 127
+			end)
+			return
+		end
+		if FDProtocol.IsCoreCharacterLimb(part, char) then
+			return
+		end
+	end
+	if FDProtocol.IsVehicleAssembly(part) then
+		return
+	end
+	pcall(function()
+		part.RootPriority = -127
+		part.Massless = true
+		part.CanCollide = false
+		if not part.Anchored and part.AssemblyRootPart == part then
+			part.AssemblyLinearVelocity = Vector3.zero
+			part.AssemblyAngularVelocity = Vector3.zero
+		end
+	end)
+end
+
+function FDProtocol.PinCharacterRootPriority(charModel: Model)
+	local hrp = charModel:FindFirstChild("HumanoidRootPart")
+	if hrp and hrp:IsA("BasePart") then
+		pcall(function()
+			hrp.RootPriority = 127
+		end)
+	end
+end
+
+function FDProtocol.IsProtectedFD(inst: Instance, fdFolder: Instance?): boolean
+	if fdFolder and (inst == fdFolder or inst:IsDescendantOf(fdFolder)) then
+		return true
+	end
+	if
+		inst.Name == "FDClient"
+		and inst:IsA("LocalScript")
+		and inst.Parent
+		and inst.Parent.Name == "StarterPlayerScripts"
+	then
+		return true
+	end
+	if inst.Name == "FDServer" and inst:IsA("Script") and inst.Parent and inst.Parent.Name == "ServerScriptService" then
+		return true
+	end
+	if inst.Name == "FilteringDisabled" and inst:IsA("Script") and inst.Parent == workspace then
+		return true
+	end
+	return false
+end
+
+return FDProtocol
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="3">
+      <Properties>
+        <string name="Name">FDServer</string>
+        <bool name="Disabled">true</bool>
+        <string name="Source"><![CDATA[--!strict
+-- FDServer v2: Clean, Unlimited-Speed (60Hz) Filtering Disabled Emulator Server
+-- - 1-packet native `cloneTree` for Cars, Tools, Doors, NPCs, & Props (100% native Scripts/Prompts/ClickDetectors/Seats!)
+-- - Zero-hole dense wire arrays + compact integer property IDs
+-- - C++-level duplicate creation guard (item.inst ~= nil -> 0% chance of duplicate/crash loops)
+-- - 900-byte MTU chunked UnreliableRemoteEvent streaming
+-- - Character RootPriority=127 & armor/tool stabilization (zero flings, zero rubberbanding)
+
+local CollectionService = game:GetService("CollectionService")
+local InsertService = game:GetService("InsertService")
+local Lighting = game:GetService("Lighting")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local SoundService = game:GetService("SoundService")
+
+pcall(function()
+	(SoundService :: any).RespectFilteringEnabled = false
+end)
+
+local fdFolder = ReplicatedStorage:WaitForChild("FD")
+local FDConfig = require(fdFolder:WaitForChild("FDConfig") :: ModuleScript)
+local FDProtocol = require(fdFolder:WaitForChild("FDProtocol") :: ModuleScript)
+
+local reliable = fdFolder:WaitForChild(FDProtocol.RELIABLE_NAME) :: RemoteEvent
+local unreliable = fdFolder:WaitForChild(FDProtocol.UNRELIABLE_NAME) :: UnreliableRemoteEvent
+
+-- Storage for unequipped client-created Tool visual proxies.
+-- MUST live OUTSIDE `ReplicatedStorage.FD` so FDProtocol.IsProtectedFD never blocks parenting Handle/Meshes into it!
+local toolHoldersFolder = ReplicatedStorage:FindFirstChild(FDProtocol.TOOL_HOLDERS_NAME) :: Folder?
+if not toolHoldersFolder then
+	local th = Instance.new("Folder")
+	th.Name = FDProtocol.TOOL_HOLDERS_NAME
+	th.Parent = ReplicatedStorage
+	toolHoldersFolder = th
+end
+assert(toolHoldersFolder ~= nil, "Failed to create _FD_ToolHolders folder")
+
+local RIGHT_ARM_GRIP_C0 = CFrame.new(0, -1, 0, 1, 0, 0, 0, 0, 1, 0, -1, 0)
+local toolProxyGrip: { [Model]: CFrame } = setmetatable({}, { __mode = "k" }) :: any
+local toolProxyWeld: { [Model]: Weld } = setmetatable({}, { __mode = "k" }) :: any
+
+local ATTR_SID = FDProtocol.ATTR_SID
+local ATTR_OWNER = FDProtocol.ATTR_OWNER
+local ATTR_CID = FDProtocol.ATTR_CID
+local EPS = FDConfig.NumericEpsilon
+local EncodeProp = FDProtocol.EncodeProp
+local DecodeProp = FDProtocol.DecodeProp
+local DecodeRef = FDProtocol.DecodeRef
+local PackVal = FDProtocol.PackVal
+local UnpackVal = FDProtocol.UnpackVal
+
+-- Core tracking maps (weak references prevent memory leaks across 500-player sessions)
+local serverBySid: { [number]: Instance } = setmetatable({}, { __mode = "v" }) :: any
+local nextSid = 0
+
+local ownerUserId: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
+-- Exact Deferred-safe suppression ref-counter: stays active through the exact Deferred signal cycle,
+-- then clears automatically on `task.defer` without dropping subsequent frames!
+local suppressCount: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
+local touchBridged: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
+local npcAnimTracks: { [Instance]: { [string]: AnimationTrack } } = setmetatable({}, { __mode = "k" }) :: any
+
+local function markServerSuppressed(inst: Instance)
+	suppressCount[inst] = (suppressCount[inst] or 0) + 1
+	-- Nested task.defer guarantees the decrement runs in Deferred Batch 2 (strictly AFTER
+	-- Batch 1's Changed/AttributeChanged signals queued by this turn, still within the same frame).
+	task.defer(function()
+		task.defer(function()
+			local c = (suppressCount[inst] or 1) - 1
+			if c <= 0 then
+				suppressCount[inst] = nil
+			else
+				suppressCount[inst] = c
+			end
+		end)
+	end)
+end
+
+local function isServerSuppressed(inst: Instance): boolean
+	return (suppressCount[inst] or 0) > 0
+end
+
+local userIdToPlayer: { [number]: Player } = {}
+local playerCount = 0
+local playerCidMaps: { [Player]: { [number]: Instance } } = {}
+local unresolvedRefs: { [Player]: { [number]: { { inst: Instance, prop: string } } } } = {}
+local unresolvedParents: { [Player]: { [number]: { { inst: Instance, playSound: boolean } } } } = {}
+
+-- Server-wide coalesced tick buffers (single O(1) FireAllClients per Heartbeat!)
+local pendingEchoProps: { [Instance]: { [any]: any } } = {}
+local pendingEchoReparents: { [Instance]: Instance? } = {}
+local pendingEchoReparentsSet: { [Instance]: boolean } = {}
+local pendingEchoAttrs: { [Instance]: { [string]: any } } = {}
+local pendingEchoDestroys: { [Instance]: boolean } = {}
+local pendingUnreliableEcho: { [Instance]: { [any]: any } } = {}
+local hasEchoProps, hasEchoReparents, hasEchoAttrs, hasEchoDestroys, hasUnreliableEcho =
+	false, false, false, false, false
+
+-- Per-player unicast buffers
+local pendingAcks: { [Player]: { any } } = {}
+local pendingPromoted: { [Player]: { any } } = {} -- [cid, serverRoot, ...] for single-instance cloneTree swap
+local pendingNotLocal: { [Player]: { { any } } } = {}
+
+type OwnerSyncTick = {
+	props: { [Instance]: { [any]: any } }?,
+	reparents: { [Instance]: Instance? }?,
+	reparentsSet: { [Instance]: boolean }?,
+	attrs: { [Instance]: { [string]: any } }?,
+	destroys: { [Instance]: boolean }?,
+	unreliable: { [Instance]: { [any]: any } }?,
+}
+local pendingOwnerSync: { [number]: OwnerSyncTick } = {}
+
+-- Protected roots
+local watchedServices: { Instance } = {}
+local protectedRoots: { [Instance]: boolean } = {
+	[game] = true,
+	[fdFolder] = true,
+	[toolHoldersFolder] = true,
+}
+
+for _, serviceName in ipairs(FDProtocol.WATCHED_SERVICE_NAMES) do
+	local ok, svc = pcall(game.GetService, game, serviceName)
+	if ok and svc then
+		table.insert(watchedServices, svc)
+		protectedRoots[svc] = true
+	end
+end
+
+local function isProtected(inst: Instance): boolean
+	if protectedRoots[inst] or inst.Parent == game then
+		return true
+	end
+	return FDProtocol.IsProtectedFD(inst, fdFolder)
+end
+
+local function stampServerInstance(inst: Instance)
+	if FDProtocol.IsProtectedFD(inst, fdFolder) then
+		return
+	end
+	if inst:IsA("BasePart") then
+		local char = FDProtocol.FindCharacterModel(inst)
+		if char then
+			FDProtocol.StabilizeCharacterPart(inst, char)
+		end
+	elseif inst:IsA("Humanoid") and inst.Parent and inst.Parent:IsA("Model") then
+		FDProtocol.PinCharacterRootPriority(inst.Parent)
+	end
+	local existingSid = inst:GetAttribute(ATTR_SID)
+	if type(existingSid) == "number" and serverBySid[existingSid] == inst then
+		return
+	end
+	nextSid += 1
+	local sid = nextSid
+	serverBySid[sid] = inst
+	inst:SetAttribute(ATTR_SID, sid)
+end
+
+-- FD Trust / Anti-Abuse System: known in-game assets & 1-minute ban enforcement
+local ASSET_ID_PROPS: { [string]: boolean } = {
+	MeshId = true,
+	_MeshId = true,
+	TextureId = true,
+	TextureID = true,
+	Texture = true,
+	SoundId = true,
+	Image = true,
+	AnimationId = true,
+	SkyboxBk = true,
+	SkyboxDn = true,
+	SkyboxFt = true,
+	SkyboxLf = true,
+	SkyboxRt = true,
+	SkyboxUp = true,
+	MoonTextureId = true,
+	SunTextureId = true,
+	ShirtTemplate = true,
+	PantsTemplate = true,
+	Graphic = true,
+	ColorMap = true,
+	MetalnessMap = true,
+	NormalMap = true,
+	RoughnessMap = true,
+	OverlayTextureId = true,
+	BaseTextureId = true,
+}
+
+local SKYBOX_OR_LIGHTING_CLASSES: { [string]: boolean } = {
+	Sky = true,
+	Atmosphere = true,
+	Clouds = true,
+	ColorCorrectionEffect = true,
+	BloomEffect = true,
+	BlurEffect = true,
+	SunRaysEffect = true,
+	DepthOfFieldEffect = true,
+}
+
+local RESTRICTED_FOREIGN_CREATE_CLASSES: { [string]: boolean } = {
+	Sky = true,
+	Atmosphere = true,
+	Clouds = true,
+	Decal = true,
+	Texture = true,
+	Hint = true,
+	Message = true,
+	Explosion = true,
+	MeshPart = true,
+	SpecialMesh = true,
+	FileMesh = true,
+	Sound = true,
+	Tool = true,
+	HopperBin = true,
+	Model = true,
+	Part = true,
+	WedgePart = true,
+	CornerWedgePart = true,
+	TrussPart = true,
+	Seat = true,
+	VehicleSeat = true,
+	SpawnLocation = true,
+	ScreenGui = true,
+	BillboardGui = true,
+	SurfaceGui = true,
+	ParticleEmitter = true,
+	Fire = true,
+	Smoke = true,
+	Sparkles = true,
+	Trail = true,
+	Beam = true,
+	Highlight = true,
+	ColorCorrectionEffect = true,
+	BloomEffect = true,
+	BlurEffect = true,
+	SunRaysEffect = true,
+	DepthOfFieldEffect = true,
+}
+
+local knownGameAssets: { [string]: boolean } = {}
+local tempBans: { [number]: number } = {}
+local banInFlight: { [number]: boolean } = {}
+
+local function normalizeAssetId(val: any): string?
+	if type(val) ~= "string" or val == "" then
+		return nil
+	end
+	local lower = string.lower(val)
+	-- Built-in Roblox engine assets (`rbxasset://...`) are always safe
+	if string.sub(lower, 1, 11) == "rbxasset://" then
+		return nil
+	end
+	local digits = string.match(lower, "%d+")
+	if digits then
+		return digits
+	end
+	return lower
+end
+
+local function recordKnownAssetsFromInstance(inst: Instance)
+	for propName in pairs(ASSET_ID_PROPS) do
+		if propName ~= "_MeshId" then
+			local ok, val = pcall(function()
+				return (inst :: any)[propName]
+			end)
+			if ok then
+				local norm = normalizeAssetId(val)
+				if norm then
+					knownGameAssets[norm] = true
+				end
+			end
+		end
+	end
+end
+
+local function isSkyboxOrLightingInstance(inst: Instance): boolean
+	if inst == Lighting then
+		return true
+	end
+	if SKYBOX_OR_LIGHTING_CLASSES[inst.ClassName] then
+		return true
+	end
+	if inst:IsDescendantOf(Lighting) then
+		return true
+	end
+	return false
+end
+
+local function banAbuser(player: Player, reason: string)
+	local uid = player.UserId
+	if banInFlight[uid] then
+		return
+	end
+	banInFlight[uid] = true
+	local duration = math.max(10, FDConfig.AntiAbuseBanDuration or 60)
+	tempBans[uid] = os.clock() + duration
+	warn(string.format("[FD Anti-Abuse] Banned %s (%d) for %ds — Reason: %s", player.Name, uid, duration, reason))
+	task.spawn(function()
+		pcall(function()
+			Players:BanAsync({
+				UserIds = { uid },
+				Duration = duration,
+				DisplayReason = string.format(
+					"You have been banned for 1 minute for abusing Filtering Disabled (%s).",
+					reason
+				),
+				PrivateReason = "FD Anti-Abuse: " .. reason,
+				ExcludeAltAccounts = false,
+				ApplyToUniverse = false,
+			})
+		end)
+		if player.Parent == Players then
+			pcall(function()
+				player:Kick(
+					string.format("You have been banned for 1 minute for abusing Filtering Disabled (%s).", reason)
+				)
+			end)
+		end
+		banInFlight[uid] = nil
+	end)
+end
+
+-- Check an entire reliable packet for untrusted abuse BEFORE mutating any server state
+local function checkUntrustedPacketAbuse(player: Player, packet: any, cidMap: { [number]: Instance }): string?
+	if not FDConfig.AntiAbuseEnabled or FDConfig.IsPlayerTrusted(player) then
+		return nil
+	end
+
+	-- 1. Check destroys of Sky / Lighting
+	if type(packet.destroys) == "table" then
+		for _, targetRef in ipairs(packet.destroys) do
+			local target = DecodeRef(targetRef, cidMap)
+			if typeof(target) == "Instance" and isSkyboxOrLightingInstance(target) then
+				return "Unauthorized Skybox/Lighting destruction"
+			end
+		end
+	end
+
+	-- 2. Check creates (Skybox/Lighting, unknown Asset IDs, or foreign uncloned objects)
+	if type(packet.creates) == "table" then
+		for _, item in ipairs(packet.creates) do
+			if type(item) ~= "table" or typeof(item.inst) == "Instance" then
+				continue
+			end
+			local cls = item.cls
+			if type(cls) ~= "string" then
+				continue
+			end
+			local par = DecodeRef(item.par, cidMap)
+			if SKYBOX_OR_LIGHTING_CLASSES[cls] or (typeof(par) == "Instance" and isSkyboxOrLightingInstance(par)) then
+				return "Unauthorized Skybox/Lighting creation (" .. cls .. ")"
+			end
+			if type(item.props) == "table" then
+				local rawProps = item.props
+				for pi = 1, #rawProps - 1, 2 do
+					local pName = DecodeProp(rawProps[pi])
+					if pName and ASSET_ID_PROPS[pName] then
+						local norm = normalizeAssetId(UnpackVal(rawProps[pi + 1]))
+						if norm and not knownGameAssets[norm] then
+							return "Unauthorized unknown asset (" .. pName .. ")"
+						end
+					end
+				end
+			end
+			if typeof(item.cloneSrc) ~= "Instance" and RESTRICTED_FOREIGN_CREATE_CLASSES[cls] then
+				return "Unauthorized foreign object creation (" .. cls .. ")"
+			end
+		end
+	end
+
+	-- 3. Check property edits (Skybox/Lighting edits or unknown Asset IDs)
+	if type(packet.props) == "table" then
+		local fp = packet.props
+		for i = 1, #fp - 2, 3 do
+			local target = DecodeRef(fp[i], cidMap)
+			local prop = DecodeProp(fp[i + 1])
+			if typeof(target) == "Instance" and prop then
+				if isSkyboxOrLightingInstance(target) then
+					return "Unauthorized Skybox/Lighting modification"
+				end
+				if ASSET_ID_PROPS[prop] then
+					local val = UnpackVal(fp[i + 2])
+					local norm = normalizeAssetId(val)
+					if norm and not knownGameAssets[norm] then
+						return "Unauthorized unknown asset ID (" .. prop .. ")"
+					end
+				end
+			end
+		end
+	end
+
+	-- 4. Check reparents into/out of Lighting
+	if type(packet.reparents) == "table" then
+		local fr = packet.reparents
+		for i = 1, #fr - 1, 2 do
+			local target = DecodeRef(fr[i], cidMap)
+			local newParent = DecodeRef(UnpackVal(fr[i + 1]), cidMap)
+			if typeof(target) == "Instance" and isSkyboxOrLightingInstance(target) then
+				return "Unauthorized Skybox/Lighting reparent"
+			end
+			if typeof(newParent) == "Instance" and isSkyboxOrLightingInstance(newParent) then
+				return "Unauthorized reparent into Lighting"
+			end
+		end
+	end
+
+	return nil
+end
+
+for _, svc in ipairs(watchedServices) do
+	stampServerInstance(svc)
+	recordKnownAssetsFromInstance(svc)
+	for _, desc in ipairs(svc:GetDescendants()) do
+		stampServerInstance(desc)
+		recordKnownAssetsFromInstance(desc)
+	end
+	svc.DescendantAdded:Connect(stampServerInstance)
+end
+
+-- O(1) Player tracking + temp-ban & trust attribute sync
+local function registerPlayer(player: Player)
+	local uid = player.UserId
+	local banExpire = tempBans[uid]
+	if banExpire and os.clock() < banExpire then
+		local remaining = math.max(1, math.ceil(banExpire - os.clock()))
+		pcall(function()
+			player:Kick(
+				string.format("You are temporarily banned for abusing Filtering Disabled (%ds remaining).", remaining)
+			)
+		end)
+		return
+	end
+	player:SetAttribute("_FD_Trusted", FDConfig.IsPlayerTrusted(player))
+	if not userIdToPlayer[uid] then
+		userIdToPlayer[uid] = player
+		playerCount += 1
+	end
+end
+for _, p in ipairs(Players:GetPlayers()) do
+	registerPlayer(p)
+end
+Players.PlayerAdded:Connect(registerPlayer)
+Players.PlayerRemoving:Connect(function(player: Player)
+	local uid = player.UserId
+	if userIdToPlayer[uid] == player then
+		userIdToPlayer[uid] = nil
+		playerCount = math.max(0, playerCount - 1)
+	end
+	playerCidMaps[player] = nil
+	unresolvedRefs[player] = nil
+	unresolvedParents[player] = nil
+	pendingAcks[player] = nil
+	pendingPromoted[player] = nil
+	pendingNotLocal[player] = nil
+	pendingOwnerSync[uid] = nil
+end)
+
+local function getCidMap(player: Player): { [number]: Instance }
+	local map = playerCidMaps[player]
+	if not map then
+		map = setmetatable({}, { __mode = "v" }) :: any
+		playerCidMaps[player] = map
+	end
+	return map
+end
+
+local function getOwnerSync(uid: number): OwnerSyncTick
+	local s = pendingOwnerSync[uid]
+	if not s then
+		s = {}
+		pendingOwnerSync[uid] = s
+	end
+	return s
+end
+
+local function queueEchoProp(target: Instance, propKey: any, val: any)
+	local m = pendingEchoProps[target]
+	if not m then
+		m = {}
+		pendingEchoProps[target] = m
+	end
+	m[propKey] = val
+	hasEchoProps = true
+end
+
+local function queueOwnerProp(uid: number, target: Instance, propKey: any, val: any)
+	local s = getOwnerSync(uid)
+	local props = s.props
+	if not props then
+		props = {}
+		s.props = props
+	end
+	local m = props[target]
+	if not m then
+		m = {}
+		props[target] = m
+	end
+	m[propKey] = val
+end
+
+local function stabilizeForCharacter(inst: Instance, charModel: Model)
+	FDProtocol.PinCharacterRootPriority(charModel)
+	if inst:IsA("BasePart") then
+		FDProtocol.StabilizeCharacterPart(inst, charModel)
+	else
+		for _, desc in ipairs(inst:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				FDProtocol.StabilizeCharacterPart(desc, charModel)
+			end
+		end
+	end
+	local charOwner = Players:GetPlayerFromCharacter(charModel)
+	if charOwner then
+		local hrp = charModel:FindFirstChild("HumanoidRootPart")
+		if hrp and hrp:IsA("BasePart") and not hrp.Anchored then
+			pcall(function()
+				hrp:SetNetworkOwner(charOwner)
+			end)
+		end
+	end
+end
+
+local function stabilizeJointParts(joint: Instance)
+	if not (joint:IsA("JointInstance") or joint:IsA("WeldConstraint")) then
+		return
+	end
+	local p0: BasePart? = (joint :: any).Part0
+	local p1: BasePart? = (joint :: any).Part1
+	if not p0 or not p1 then
+		return
+	end
+	local char0 = FDProtocol.FindCharacterModel(p0)
+	local char1 = FDProtocol.FindCharacterModel(p1)
+	local char = char0 or char1
+	if char then
+		FDProtocol.StabilizeCharacterPart(p0, char0)
+		FDProtocol.StabilizeCharacterPart(p1, char1)
+		stabilizeForCharacter(joint, char)
+	end
+end
+
+local function attachTouchBridge(part: BasePart)
+	if touchBridged[part] ~= nil then
+		return
+	end
+	touchBridged[part] = 0
+	part.Touched:Connect(function(hit: BasePart)
+		if not hit or hit.Parent == nil then
+			return
+		end
+		local oUid = ownerUserId[part]
+		if not oUid then
+			return
+		end
+		local ownerPlr = userIdToPlayer[oUid]
+		if not ownerPlr then
+			return
+		end
+		if (ownerPlr.Character and hit:IsDescendantOf(ownerPlr.Character)) or ownerUserId[hit] == oUid then
+			return
+		end
+		local now = os.clock()
+		if (now - (touchBridged[part] or 0)) < 0.06 then
+			return
+		end
+		touchBridged[part] = now
+		queueOwnerProp(oUid, part, EncodeProp("_TouchPulse"), hit)
+	end)
+end
+
+local function hookOwnedMirror(inst: Instance)
+	if inst:IsA("Folder") or inst:IsA("LuaSourceContainer") then
+		return
+	end
+	if inst:IsA("ProximityPrompt") then
+		inst.Triggered:Connect(function(triggerPlayer: Player)
+			local oUid = ownerUserId[inst]
+			if oUid and triggerPlayer.UserId ~= oUid and userIdToPlayer[oUid] then
+				queueOwnerProp(oUid, inst, EncodeProp("_PromptTrigger"), triggerPlayer)
+			end
+		end)
+	end
+	if inst:IsA("Seat") or inst:IsA("VehicleSeat") then
+		inst:GetPropertyChangedSignal("Occupant"):Connect(function()
+			local oUid = ownerUserId[inst]
+			if oUid and userIdToPlayer[oUid] then
+				queueOwnerProp(oUid, inst, EncodeProp("_SeatOccupant"), PackVal((inst :: any).Occupant))
+			end
+		end)
+	end
+	if inst:IsA("ValueBase") then
+		(inst :: any).Changed:Connect(function(newVal: any)
+			if isServerSuppressed(inst) then
+				return
+			end
+			local oUid = ownerUserId[inst]
+			if oUid and userIdToPlayer[oUid] then
+				queueOwnerProp(oUid, inst, EncodeProp("Value"), PackVal(newVal))
+			end
+		end)
+	else
+		inst.Changed:Connect(function(rawProp: string)
+			if isServerSuppressed(inst) or FDProtocol.IGNORED_PROPS[rawProp] then
+				return
+			end
+			local oUid = ownerUserId[inst]
+			if not oUid or not userIdToPlayer[oUid] then
+				return
+			end
+			local prop = rawProp
+			if inst:IsA("BasePart") then
+				prop = FDProtocol.BASEPART_PROP_ALIAS[rawProp] or rawProp
+			end
+			local ok, val = pcall(function()
+				return (inst :: any)[prop]
+			end)
+			if not ok then
+				return
+			end
+			local encKey = EncodeProp(prop)
+			if FDProtocol.STREAM_PROPS[prop] then
+				local s = getOwnerSync(oUid)
+				if not s.unreliable then
+					s.unreliable = {}
+				end
+				local um = (s.unreliable :: { [Instance]: { [any]: any } })[inst]
+				if not um then
+					um = {}
+					(s.unreliable :: { [Instance]: { [any]: any } })[inst] = um
+				end
+				um[encKey] = val
+			else
+				queueOwnerProp(oUid, inst, encKey, PackVal(val))
+			end
+		end)
+	end
+end
+
+local function playNpcAnimation(humOrAnim: Instance, payload: any)
+	if type(payload) ~= "table" then
+		return
+	end
+	local animId = payload[1]
+	local speed = if type(payload[2]) == "number" then payload[2] else 1
+	local looped = payload[3]
+	local priorityVal = payload[4]
+	if type(animId) ~= "string" or animId == "" then
+		return
+	end
+	local animator: Animator? = nil
+	if humOrAnim:IsA("Animator") then
+		animator = humOrAnim
+	elseif humOrAnim:IsA("Humanoid") then
+		animator = humOrAnim:FindFirstChildOfClass("Animator")
+		if not animator then
+			local newAnim = Instance.new("Animator")
+			newAnim.Parent = humOrAnim
+			animator = newAnim
+		end
+	end
+	if not animator then
+		return
+	end
+	local tracks = npcAnimTracks[animator]
+	if not tracks then
+		tracks = {}
+		npcAnimTracks[animator] = tracks
+	end
+	local track = tracks[animId]
+	if not track then
+		local animObj = Instance.new("Animation")
+		animObj.AnimationId = animId
+		local okLoad, loaded = pcall(function()
+			return (animator :: Animator):LoadAnimation(animObj)
+		end)
+		if not okLoad or not loaded then
+			return
+		end
+		track = loaded
+		tracks[animId] = loaded
+	end
+	assert(track ~= nil, "Expected AnimationTrack")
+	pcall(function()
+		if type(looped) == "boolean" then
+			track.Looped = looped
+		end
+		if type(priorityVal) == "number" then
+			for _, e in ipairs(Enum.AnimationPriority:GetEnumItems()) do
+				if e.Value == priorityVal then
+					track.Priority = e
+					break
+				end
+			end
+		end
+		track:Play(0.1, 1, speed)
+	end)
+end
+
+local function stopNpcAnimation(humOrAnim: Instance, animId: any)
+	if type(animId) ~= "string" then
+		return
+	end
+	local animator: Animator? = if humOrAnim:IsA("Animator")
+		then humOrAnim
+		elseif humOrAnim:IsA("Humanoid") then humOrAnim:FindFirstChildOfClass("Animator")
+		else nil
+	if not animator then
+		return
+	end
+	local tracks = npcAnimTracks[animator]
+	if tracks and tracks[animId] then
+		pcall(function()
+			tracks[animId]:Stop(0.1)
+		end)
+	end
+end
+
+local function attachToolProxyToCharacter(toolModel: Model, charModel: Model)
+	stabilizeForCharacter(toolModel, charModel)
+	local oldWeld = toolProxyWeld[toolModel]
+	if oldWeld then
+		pcall(function()
+			oldWeld:Destroy()
+		end)
+		toolProxyWeld[toolModel] = nil
+	end
+	toolModel.Parent = charModel
+	local handle = toolModel:FindFirstChild("Handle")
+	local rightArm = charModel:FindFirstChild("Right Arm") or charModel:FindFirstChild("RightHand")
+	if handle and handle:IsA("BasePart") and rightArm and rightArm:IsA("BasePart") then
+		FDProtocol.StabilizeCharacterPart(handle, charModel)
+		local w = Instance.new("Weld")
+		w.Name = "FDToolWeld"
+		w.Part0 = rightArm
+		w.Part1 = handle
+		w.C0 = RIGHT_ARM_GRIP_C0
+		w.C1 = toolProxyGrip[toolModel] or CFrame.identity
+		w.Parent = handle
+		toolProxyWeld[toolModel] = w
+	end
+end
+
+local function detachToolProxy(toolModel: Model, newParent: Instance?)
+	local oldWeld = toolProxyWeld[toolModel]
+	if oldWeld then
+		pcall(function()
+			oldWeld:Destroy()
+		end)
+		toolProxyWeld[toolModel] = nil
+	end
+	if newParent and newParent:IsA("Backpack") then
+		-- Keep unequipped client-created Tool proxy out of Backpack so Client 1 never gets a 2nd hotbar slot!
+		toolModel.Parent = toolHoldersFolder
+	elseif newParent == workspace then
+		local handle = toolModel:FindFirstChild("Handle")
+		if handle and handle:IsA("BasePart") then
+			pcall(function()
+				handle.CanCollide = true
+				handle.Massless = false
+				handle.RootPriority = 0
+			end)
+		end
+		toolModel.Parent = workspace
+	else
+		toolModel.Parent = newParent
+	end
+end
+
+local function applyProperty(inst: Instance, prop: string, val: any): boolean
+	if
+		prop == "Grip"
+		and inst:IsA("Model")
+		and inst:GetAttribute("_FD_ToolProxy") == true
+		and typeof(val) == "CFrame"
+	then
+		toolProxyGrip[inst] = val
+		local w = toolProxyWeld[inst]
+		if w and w.Parent ~= nil then
+			pcall(function()
+				w.C1 = val
+			end)
+		end
+		return true
+	end
+	if prop == "_HasTouch" then
+		if val == true and inst:IsA("BasePart") then
+			attachTouchBridge(inst)
+		end
+		return false
+	elseif prop == "_ModelPivotTo" then
+		if inst:IsA("Model") and typeof(val) == "CFrame" then
+			pcall(function()
+				inst:PivotTo(val)
+			end)
+			return true
+		end
+		return false
+	elseif prop == "_ModelScale" then
+		if inst:IsA("Model") and type(val) == "number" and val > 0 then
+			pcall(function()
+				inst:ScaleTo(val)
+			end)
+			return true
+		end
+		return false
+	elseif prop == "_PlayAnim" then
+		playNpcAnimation(inst, val)
+		return false
+	elseif prop == "_StopAnim" then
+		stopNpcAnimation(inst, val)
+		return false
+	elseif prop == "_ToolActivate" and inst:IsA("Tool") then
+		pcall(function()
+			inst:Activate()
+		end)
+		return false
+	elseif prop == "_ToolDeactivate" and inst:IsA("Tool") then
+		pcall(function()
+			inst:Deactivate()
+		end)
+		return false
+	elseif (prop == "_RightGripC0" or prop == "_RightGripC1") and typeof(val) == "CFrame" then
+		local rg = inst:FindFirstChild("RightGrip")
+		if rg and rg:IsA("Weld") then
+			pcall(function()
+				if prop == "_RightGripC0" then
+					rg.C0 = val
+				else
+					rg.C1 = val
+				end
+			end)
+			return true
+		end
+		-- Also update any equipped client-created Tool proxy weld (`FDToolWeld`) on this character!
+		local char = FDProtocol.FindCharacterModel(inst)
+		if char then
+			for _, child in ipairs(char:GetChildren()) do
+				if child:IsA("Model") and child:GetAttribute("_FD_ToolProxy") == true then
+					local w = toolProxyWeld[child]
+					if w and w.Parent ~= nil then
+						pcall(function()
+							if prop == "_RightGripC0" then
+								w.C0 = val
+							else
+								w.C1 = val
+							end
+						end)
+						return true
+					end
+				end
+			end
+		end
+		return false
+	elseif prop == "_SoundAction" and inst:IsA("Sound") then
+		pcall(function()
+			if val == "Play" then
+				inst:Play()
+			elseif val == "Stop" then
+				inst:Stop()
+			elseif val == "Pause" then
+				inst:Pause()
+			elseif val == "Resume" then
+				inst:Resume()
+			end
+		end)
+		return true
+	elseif prop == "Playing" and inst:IsA("Sound") then
+		pcall(function()
+			if val == true then
+				inst:Play()
+			elseif inst.IsPlaying then
+				inst:Stop()
+			end
+		end)
+		return true
+	elseif prop == "WalkToPoint" and inst:IsA("Humanoid") and typeof(val) == "Vector3" then
+		pcall(function()
+			inst:MoveTo(val)
+		end)
+		return true
+	end
+
+	-- Never overwrite world CFrame on subordinate welded armor parts of a real Player Character
+	if prop == "CFrame" and inst:IsA("BasePart") then
+		local root = inst.AssemblyRootPart
+		if
+			root
+			and root ~= inst
+			and FDProtocol.IsPlayerCharacterModel(FDProtocol.FindCharacterModel(root), Players)
+		then
+			return false
+		end
+		local char = FDProtocol.FindCharacterModel(inst)
+		if FDProtocol.IsPlayerCharacterModel(char, Players) and char ~= nil then
+			if
+				inst.Name ~= "HumanoidRootPart"
+				and not FDProtocol.IsCoreCharacterLimb(inst, char)
+				and #inst:GetJoints() > 0
+			then
+				return false
+			end
+		end
+	end
+
+	local okGet, current = pcall(function()
+		return (inst :: any)[prop]
+	end)
+	if okGet and FDProtocol.ValuesNearlyEqual(current, val, EPS) then
+		return false
+	end
+
+	local okSet = pcall(function()
+		(inst :: any)[prop] = val
+	end)
+	if okSet and (prop == "Part0" or prop == "Part1") then
+		stabilizeJointParts(inst)
+	end
+	return okSet
+end
+
+local PRIORITY_PROPS =
+	{ "Archivable", "Name", "MaxHealth", "UseJumpPower", "Shape", "MeshType", "Anchored", "Size", "CFrame" }
+
+local function createSingleInstance(className: string, propDict: { [string]: any }?, cloneSrc: any): Instance?
+	if FDProtocol.IGNORED_CLASSES[className] or FDProtocol.CLONE_ONLY_CLASSES[className] then
+		return nil
+	end
+	if
+		(className == "Weld" or className == "ManualWeld")
+		and propDict
+		and FDProtocol.ENGINE_MANAGED_WELDS[propDict.Name]
+	then
+		return nil
+	end
+
+	-- Raw client-created `Instance.new("Tool")`: represent as a conflict-free Model (`_FD_ToolProxy = true`)
+	-- so it NEVER creates a duplicate Backpack hotbar slot, NEVER fights Humanoid:EquipTool, and NEVER flings!
+	if className == "Tool" and cloneSrc == nil then
+		local proxy = Instance.new("Model")
+		proxy:SetAttribute("_FD_ToolProxy", true)
+		if propDict and typeof(propDict.Grip) == "CFrame" then
+			toolProxyGrip[proxy] = propDict.Grip
+		end
+		return proxy
+	end
+
+	if
+		typeof(cloneSrc) == "Instance"
+		and cloneSrc.ClassName == className
+		and cloneSrc ~= script
+		and not FDProtocol.IsProtectedFD(cloneSrc, fdFolder)
+	then
+		local okClone, cloned = pcall(function()
+			local prev = cloneSrc.Archivable
+			if not prev then
+				cloneSrc.Archivable = true
+			end
+			local c = cloneSrc:Clone()
+			if not prev then
+				cloneSrc.Archivable = false
+			end
+			if c then
+				c:ClearAllChildren()
+			end
+			return c
+		end)
+		if okClone and cloned then
+			return cloned
+		end
+	end
+
+	local meshId = if propDict then propDict._MeshId else nil
+	if className == "MeshPart" and type(meshId) == "string" and meshId ~= "" then
+		local okMesh, meshPart = pcall(function()
+			return InsertService:CreateMeshPartAsync(
+				meshId,
+				Enum.CollisionFidelity.Default,
+				Enum.RenderFidelity.Automatic
+			)
+		end)
+		if okMesh and meshPart then
+			return meshPart
+		end
+		local fallback = Instance.new("Part")
+		local sm = Instance.new("SpecialMesh")
+		sm.MeshType = Enum.MeshType.FileMesh
+		sm.MeshId = meshId
+		if propDict and type(propDict.TextureID) == "string" then
+			sm.TextureId = propDict.TextureID
+		end
+		sm.Parent = fallback
+		return fallback
+	end
+
+	local ok, inst = pcall(Instance.new, className)
+	return if ok then inst else nil
+end
+
+-- Main reliable packet handler
+reliable.OnServerEvent:Connect(function(player: Player, packet: any)
+	if type(packet) ~= "table" then
+		return
+	end
+
+	local cidMap = getCidMap(player)
+	local senderUid = player.UserId
+
+	-- Anti-Abuse / FD Trust Gate: block & ban untrusted Skybox/Lighting or foreign asset abuse
+	local abuseReason = checkUntrustedPacketAbuse(player, packet, cidMap)
+	if abuseReason then
+		banAbuser(player, abuseReason)
+		return
+	end
+	-- Safe opt-in default: when RequireWhitelistForReplication is true, reject untrusted replication
+	if FDConfig.RequireWhitelistForReplication and not FDConfig.IsPlayerTrusted(player) then
+		return
+	end
+
+	-- 0a. Destructions FIRST (e.g. `ra:BreakJoints()` + `weld(Torso, ra)` in the same frame -> zero double-joint jitter!)
+	if type(packet.destroys) == "table" then
+		for _, targetRef in ipairs(packet.destroys) do
+			local target = DecodeRef(targetRef, cidMap)
+			if typeof(target) ~= "Instance" or target.Parent == nil or isProtected(target) or target:IsA("Player") then
+				continue
+			end
+			local oUid = ownerUserId[target]
+			if oUid and oUid ~= senderUid and userIdToPlayer[oUid] then
+				local s = getOwnerSync(oUid)
+				if not s.destroys then
+					s.destroys = {}
+				end
+				(s.destroys :: { [Instance]: boolean })[target] = true
+			end
+			pendingEchoDestroys[target] = true
+			hasEchoDestroys = true
+			pcall(function()
+				target:Destroy()
+			end)
+		end
+	end
+
+	-- 0. NATIVE 1-PACKET `cloneTree` (Cars, Tools, Doors, NPCs, Houses — SINGLE REAL INSTANCE FOR ALL CLIENTS!)
+	if type(packet.cloneTrees) == "table" then
+		local promList = pendingPromoted[player]
+		for _, item in ipairs(packet.cloneTrees) do
+			if type(item) ~= "table" then
+				continue
+			end
+			local cid = item.cid
+			local src = item.src
+			local par = DecodeRef(item.par, cidMap)
+			if type(cid) ~= "number" or typeof(src) ~= "Instance" or typeof(par) ~= "Instance" then
+				continue
+			end
+			if src == script or isProtected(src) or FDProtocol.IsProtectedFD(par, fdFolder) then
+				continue
+			end
+			if typeof(item.inst) == "Instance" then
+				continue
+			end
+
+			local okClone, cloned = pcall(function()
+				local prev = src.Archivable
+				if not prev then
+					src.Archivable = true
+				end
+				local c = src:Clone()
+				if not prev then
+					src.Archivable = false
+				end
+				return c
+			end)
+			if not okClone or not cloned then
+				continue
+			end
+
+			if type(item.name) == "string" then
+				cloned.Name = item.name
+			end
+
+			-- Stamp entire cloned tree with unique _FD_SIDs BEFORE parenting so NO client ever duplicates it!
+			stampServerInstance(cloned)
+			for _, desc in ipairs(cloned:GetDescendants()) do
+				stampServerInstance(desc)
+			end
+
+			-- Stabilize if cloned directly into a Character
+			local targetChar = FDProtocol.FindCharacterModel(par)
+			if targetChar then
+				stabilizeForCharacter(cloned, targetChar)
+			end
+
+			-- Parent into the live DataModel (or EquipTool if Tool into Character)
+			pcall(function()
+				if cloned:IsA("Tool") and targetChar and par == targetChar then
+					local hum = targetChar:FindFirstChildOfClass("Humanoid")
+					if hum then
+						hum:EquipTool(cloned)
+						return
+					end
+				end
+				cloned.Parent = par
+			end)
+
+			-- Apply exact ScaleTo & PivotTo / CFrame so it spawns at the EXACT millimeter!
+			if cloned:IsA("Model") then
+				if type(item.scale) == "number" and math.abs(item.scale - 1) > 1e-4 then
+					pcall(function()
+						cloned:ScaleTo(item.scale)
+					end)
+				end
+				if typeof(item.pivot) == "CFrame" then
+					pcall(function()
+						cloned:PivotTo(item.pivot)
+					end)
+				end
+			elseif cloned:IsA("BasePart") and typeof(item.pivot) == "CFrame" then
+				pcall(function()
+					cloned.CFrame = item.pivot
+				end)
+			end
+
+			cidMap[cid] = cloned
+			if not promList then
+				promList = {}
+				pendingPromoted[player] = promList
+			end
+			table.insert(promList, cid)
+			table.insert(promList, cloned)
+		end
+	end
+
+	-- 0b. Pre-pass: apply `Anchored = false` before linking new welds
+	local flatPropsPre = packet.props
+	if type(flatPropsPre) == "table" then
+		for i = 1, #flatPropsPre - 2, 3 do
+			if DecodeProp(flatPropsPre[i + 1]) == "Anchored" and flatPropsPre[i + 2] == false then
+				local t = DecodeRef(flatPropsPre[i], cidMap)
+				if typeof(t) == "Instance" and t:IsA("BasePart") and not isProtected(t) then
+					pcall(function()
+						t.Anchored = false
+					end)
+				end
+			end
+		end
+	end
+
+	-- 1. Raw Instance.new Creations (strict parent-before-child FIFO)
+	if type(packet.creates) == "table" then
+		local pendingRefs: { { inst: Instance, prop: string, ref: any } } = {}
+		local pendingWeldRel: { { wc: WeldConstraint, relCF: CFrame } } = {}
+		local pendingParents: { { inst: Instance, parentRef: any, playSound: boolean } } = {}
+		local targetPartCFrames: { { part: BasePart, cf: CFrame, linVel: Vector3?, angVel: Vector3? } } = {}
+		local pendingModelScales: { { model: Model, scale: number } } = {}
+		local ackList = pendingAcks[player]
+
+		for _, item in ipairs(packet.creates) do
+			if type(item) ~= "table" then
+				continue
+			end
+			local cid, className = item.cid, item.cls
+			if type(cid) ~= "number" or type(className) ~= "string" then
+				continue
+			end
+
+			-- C++ Engine-level duplicate guard
+			if typeof(item.inst) == "Instance" then
+				local existing = item.inst :: Instance
+				local nl = pendingNotLocal[player]
+				if not nl then
+					nl = {}
+					pendingNotLocal[player] = nl
+				end
+				table.insert(nl, { cid, existing, ownerUserId[existing] == senderUid, existing:GetAttribute(ATTR_CID) })
+				continue
+			end
+			if cidMap[cid] ~= nil then
+				continue
+			end
+
+			local propDict: { [string]: any }? = nil
+			if type(item.props) == "table" then
+				local rawProps = item.props
+				local dict: { [string]: any } = {}
+				for pi = 1, #rawProps - 1, 2 do
+					local pName = DecodeProp(rawProps[pi])
+					if pName then
+						dict[pName] = UnpackVal(rawProps[pi + 1])
+					end
+				end
+				propDict = dict
+			end
+
+			local cloneSrc = if item.src ~= nil then DecodeRef(item.src, cidMap) else nil
+			local inst = createSingleInstance(className, propDict, cloneSrc)
+			if not inst then
+				continue
+			end
+
+			nextSid += 1
+			local sid = nextSid
+			serverBySid[sid] = inst
+			inst:SetAttribute(ATTR_SID, sid)
+			inst:SetAttribute(ATTR_OWNER, senderUid)
+			inst:SetAttribute(ATTR_CID, cid)
+
+			cidMap[cid] = inst
+			ownerUserId[inst] = senderUid
+
+			-- Patch cross-batch waiting refs & children
+			local uMap = unresolvedRefs[player]
+			if uMap and uMap[cid] then
+				for _, w in ipairs(uMap[cid]) do
+					if w.inst.Parent ~= nil then
+						markServerSuppressed(w.inst)
+						pcall(function()
+							(w.inst :: any)[w.prop] = inst
+						end)
+						if w.inst:IsA("JointInstance") or w.inst:IsA("WeldConstraint") then
+							stabilizeJointParts(w.inst)
+						end
+					end
+				end
+				uMap[cid] = nil
+			end
+			local upMap = unresolvedParents[player]
+			if upMap and upMap[cid] then
+				for _, ch in ipairs(upMap[cid]) do
+					pcall(function()
+						ch.inst.Parent = inst
+						if ch.playSound and ch.inst:IsA("Sound") then
+							ch.inst:Play()
+						end
+					end)
+				end
+				upMap[cid] = nil
+			end
+
+			if not ackList then
+				ackList = {}
+				pendingAcks[player] = ackList
+			end
+			table.insert(ackList, cid)
+			table.insert(ackList, inst)
+
+			local shouldPlaySound, wantTouch = false, false
+			markServerSuppressed(inst)
+			if propDict then
+				local appliedPriority: { [string]: boolean } = {}
+				for _, pName in ipairs(PRIORITY_PROPS) do
+					local val = propDict[pName]
+					if val ~= nil and not FDProtocol.IsEncodedRef(val) then
+						appliedPriority[pName] = true
+						pcall(function()
+							(inst :: any)[pName] = val
+						end)
+					end
+				end
+				for prop, val in pairs(propDict) do
+					if appliedPriority[prop] or prop == "_MeshId" or FDProtocol.IGNORED_PROPS[prop] then
+						continue
+					end
+					if prop == "_HasTouch" then
+						wantTouch = (val == true)
+					elseif prop == "_WeldRelCF" then
+						if inst:IsA("WeldConstraint") and typeof(val) == "CFrame" then
+							table.insert(pendingWeldRel, { wc = inst, relCF = val })
+						end
+					elseif prop == "_ModelScale" then
+						if inst:IsA("Model") and type(val) == "number" and val > 0 then
+							table.insert(pendingModelScales, { model = inst, scale = val })
+						end
+					elseif FDProtocol.IsEncodedRef(val) or typeof(val) == "Instance" then
+						table.insert(pendingRefs, { inst = inst, prop = prop, ref = val })
+					elseif prop == "Playing" and inst:IsA("Sound") then
+						shouldPlaySound = (val == true)
+					else
+						pcall(function()
+							(inst :: any)[prop] = val
+						end)
+					end
+				end
+			end
+			markServerSuppressed(inst)
+
+			if FDConfig.ReplicateAttributes and type(item.attrs) == "table" then
+				for k, v in pairs(item.attrs) do
+					if type(k) == "string" and not FDProtocol.INTERNAL_ATTRS[k] then
+						pcall(function()
+							inst:SetAttribute(k, v)
+						end)
+					end
+				end
+			end
+			if type(item.tags) == "table" then
+				for _, tag in ipairs(item.tags) do
+					if type(tag) == "string" then
+						pcall(function()
+							CollectionService:AddTag(inst, tag)
+						end)
+					end
+				end
+			end
+			if inst:IsA("BasePart") and propDict and typeof(propDict.CFrame) == "CFrame" then
+				table.insert(targetPartCFrames, {
+					part = inst,
+					cf = propDict.CFrame,
+					linVel = if typeof(propDict.AssemblyLinearVelocity) == "Vector3"
+						then propDict.AssemblyLinearVelocity
+						else nil,
+					angVel = if typeof(propDict.AssemblyAngularVelocity) == "Vector3"
+						then propDict.AssemblyAngularVelocity
+						else nil,
+				})
+			end
+			if wantTouch and inst:IsA("BasePart") then
+				attachTouchBridge(inst)
+			end
+			hookOwnedMirror(inst)
+			table.insert(pendingParents, { inst = inst, parentRef = item.par, playSound = shouldPlaySound })
+		end
+
+		-- Pass 2: Parent all instances FIRST
+		for _, pEntry in ipairs(pendingParents) do
+			local parent = DecodeRef(pEntry.parentRef, cidMap)
+			if typeof(parent) == "Instance" and not FDProtocol.IsProtectedFD(parent, fdFolder) then
+				if pEntry.inst:IsA("Model") and pEntry.inst:GetAttribute("_FD_ToolProxy") == true then
+					local charBefore = FDProtocol.FindCharacterModel(parent)
+					if charBefore and parent == charBefore then
+						attachToolProxyToCharacter(pEntry.inst, charBefore)
+					else
+						detachToolProxy(pEntry.inst, parent)
+					end
+					continue
+				end
+				local charBefore = FDProtocol.FindCharacterModel(parent)
+				if charBefore and pEntry.inst:IsA("BasePart") then
+					FDProtocol.StabilizeCharacterPart(pEntry.inst, charBefore)
+				end
+				pcall(function()
+					pEntry.inst.Parent = parent
+				end)
+				if charBefore then
+					stabilizeForCharacter(pEntry.inst, charBefore)
+				end
+				if
+					pEntry.inst.Name == "Handle"
+					and pEntry.inst:IsA("BasePart")
+					and parent:IsA("Model")
+					and parent:GetAttribute("_FD_ToolProxy") == true
+				then
+					local eqChar = FDProtocol.FindCharacterModel(parent)
+					if eqChar and parent.Parent == eqChar then
+						attachToolProxyToCharacter(parent, eqChar)
+					end
+				end
+				if pEntry.playSound and pEntry.inst:IsA("Sound") then
+					pcall(function()
+						pEntry.inst:Play()
+					end)
+				end
+			elseif FDProtocol.IsEncodedRef(pEntry.parentRef) then
+				local parCid = pEntry.parentRef.__fdRef
+				if type(parCid) == "number" then
+					local upMap = unresolvedParents[player]
+					if not upMap then
+						upMap = {}
+						unresolvedParents[player] = upMap
+					end
+					local list = upMap[parCid]
+					if not list then
+						list = {}
+						upMap[parCid] = list
+					end
+					table.insert(list, { inst = pEntry.inst, playSound = pEntry.playSound })
+				end
+			else
+				pcall(function()
+					pEntry.inst:Destroy()
+				end)
+			end
+		end
+
+		-- Pass 3: Resolve Instance refs (PrimaryPart, Weld.Part0/1, Adornee)
+		for _, rEntry in ipairs(pendingRefs) do
+			local resolved = DecodeRef(rEntry.ref, cidMap)
+			if resolved ~= nil then
+				markServerSuppressed(rEntry.inst)
+				pcall(function()
+					(rEntry.inst :: any)[rEntry.prop] = resolved
+				end)
+				if rEntry.inst:IsA("JointInstance") or rEntry.inst:IsA("WeldConstraint") then
+					stabilizeJointParts(rEntry.inst)
+				end
+			elseif FDProtocol.IsEncodedRef(rEntry.ref) then
+				local targetCid = rEntry.ref.__fdRef
+				if type(targetCid) == "number" then
+					local uMap = unresolvedRefs[player]
+					if not uMap then
+						uMap = {}
+						unresolvedRefs[player] = uMap
+					end
+					local list = uMap[targetCid]
+					if not list then
+						list = {}
+						uMap[targetCid] = list
+					end
+					table.insert(list, { inst = rEntry.inst, prop = rEntry.prop })
+				end
+			end
+		end
+
+		-- Pass 3b: ScaleTo + Post-Weld CFrame Lock + WeldConstraint alignment
+		for _, ms in ipairs(pendingModelScales) do
+			if ms.model.Parent ~= nil then
+				markServerSuppressed(ms.model)
+				pcall(function()
+					ms.model:ScaleTo(ms.scale)
+				end)
+			end
+		end
+		for _, cfEntry in ipairs(targetPartCFrames) do
+			local p = cfEntry.part
+			if p.Parent == nil then
+				continue
+			end
+			if
+				p.Anchored
+				or (
+					p.AssemblyRootPart == p
+					and not FDProtocol.IsPlayerCharacterModel(FDProtocol.FindCharacterModel(p), Players)
+				)
+			then
+				markServerSuppressed(p)
+				pcall(function()
+					p.CFrame = cfEntry.cf
+					if not p.Anchored then
+						if cfEntry.linVel then
+							p.AssemblyLinearVelocity = cfEntry.linVel
+						end
+						if cfEntry.angVel then
+							p.AssemblyAngularVelocity = cfEntry.angVel
+						end
+					end
+				end)
+			end
+		end
+		for _, wEntry in ipairs(pendingWeldRel) do
+			local wc = wEntry.wc
+			local p0, p1 = wc.Part0, wc.Part1
+			if p0 and p1 and wc.Parent ~= nil then
+				local c0, c1 = FDProtocol.FindCharacterModel(p0), FDProtocol.FindCharacterModel(p1)
+				pcall(function()
+					local was = wc.Enabled
+					wc.Enabled = false
+					if c0 and (not c1 or not FDProtocol.IsCoreCharacterLimb(p1, c1)) then
+						FDProtocol.StabilizeCharacterPart(p1, c0)
+						p1.CFrame = p0.CFrame * wEntry.relCF
+					elseif c1 and (not c0 or not FDProtocol.IsCoreCharacterLimb(p0, c0)) then
+						FDProtocol.StabilizeCharacterPart(p0, c1)
+						p0.CFrame = p1.CFrame * wEntry.relCF:Inverse()
+					else
+						p1.CFrame = p0.CFrame * wEntry.relCF
+					end
+					wc.Enabled = was
+				end)
+			end
+		end
+	end
+
+	-- 2. Property updates
+	local flatProps = packet.props
+	if type(flatProps) == "table" then
+		for i = 1, #flatProps - 2, 3 do
+			local target = DecodeRef(flatProps[i], cidMap)
+			local prop = DecodeProp(flatProps[i + 1])
+			if typeof(target) ~= "Instance" or not prop or isProtected(target) or FDProtocol.IGNORED_PROPS[prop] then
+				continue
+			end
+			-- Prevent phantom double-jumping: Roblox natively replicates a player's own Humanoid.Jump!
+			if
+				target:IsA("Humanoid")
+				and prop == "Jump"
+				and player.Character
+				and target:IsDescendantOf(player.Character)
+			then
+				continue
+			end
+			local val = DecodeRef(UnpackVal(flatProps[i + 2]), cidMap)
+			local oUid = ownerUserId[target]
+			markServerSuppressed(target)
+			local applied = applyProperty(target, prop, val)
+			if applied then
+				local encKey = EncodeProp(prop)
+				queueEchoProp(target, encKey, PackVal(val))
+				if oUid and oUid ~= senderUid and userIdToPlayer[oUid] then
+					queueOwnerProp(oUid, target, encKey, PackVal(val))
+				end
+			end
+		end
+	end
+
+	-- 3. Reparents
+	local flatReparents = packet.reparents
+	if type(flatReparents) == "table" then
+		for i = 1, #flatReparents - 1, 2 do
+			local target = DecodeRef(flatReparents[i], cidMap)
+			local newParent = DecodeRef(UnpackVal(flatReparents[i + 1]), cidMap)
+			if typeof(target) ~= "Instance" or isProtected(target) or target:IsA("Player") then
+				continue
+			end
+			if
+				newParent ~= nil and (typeof(newParent) ~= "Instance" or FDProtocol.IsProtectedFD(newParent, fdFolder))
+			then
+				continue
+			end
+			if target.Parent ~= newParent then
+				if target:IsA("Model") and target:GetAttribute("_FD_ToolProxy") == true then
+					local targetChar = if newParent then FDProtocol.FindCharacterModel(newParent) else nil
+					local ok = pcall(function()
+						if targetChar and newParent == targetChar then
+							attachToolProxyToCharacter(target, targetChar)
+						else
+							detachToolProxy(target, newParent)
+						end
+					end)
+					if ok then
+						pendingEchoReparents[target] = target.Parent
+						pendingEchoReparentsSet[target] = true
+						hasEchoReparents = true
+					end
+					continue
+				end
+
+				local targetChar = if newParent then FDProtocol.FindCharacterModel(newParent) else nil
+				if targetChar then
+					if target:IsA("BasePart") then
+						FDProtocol.StabilizeCharacterPart(target, targetChar)
+					elseif target:IsA("Tool") or target:IsA("Model") then
+						for _, d in ipairs(target:GetDescendants()) do
+							if d:IsA("BasePart") then
+								FDProtocol.StabilizeCharacterPart(d, targetChar)
+							end
+						end
+					end
+				elseif target:IsA("Tool") and newParent == workspace then
+					local handle = target:FindFirstChild("Handle")
+					if handle and handle:IsA("BasePart") then
+						pcall(function()
+							handle.CanCollide = true
+							handle.Massless = false
+							handle.RootPriority = 0
+						end)
+					end
+				end
+				local ok = pcall(function()
+					if target:IsA("Tool") and targetChar and newParent == targetChar then
+						local hum = targetChar:FindFirstChildOfClass("Humanoid")
+						if hum then
+							hum:EquipTool(target)
+							return
+						end
+					end
+					target.Parent = newParent
+				end)
+				if ok then
+					if targetChar then
+						stabilizeForCharacter(target, targetChar)
+					end
+					pendingEchoReparents[target] = newParent
+					pendingEchoReparentsSet[target] = true
+					hasEchoReparents = true
+					local oUid = ownerUserId[target]
+					if oUid and oUid ~= senderUid and userIdToPlayer[oUid] then
+						local s = getOwnerSync(oUid)
+						local rMap, rSet = s.reparents, s.reparentsSet
+						if not rMap or not rSet then
+							rMap, rSet = {}, {}
+							s.reparents, s.reparentsSet = rMap, rSet
+						end
+						rMap[target] = newParent
+						rSet[target] = true
+					end
+				end
+			end
+		end
+	end
+
+	-- 4. Attributes
+	local flatAttrs = packet.attrs
+	if FDConfig.ReplicateAttributes and type(flatAttrs) == "table" then
+		for i = 1, #flatAttrs - 2, 3 do
+			local target = DecodeRef(flatAttrs[i], cidMap)
+			local attrName = flatAttrs[i + 1]
+			local attrVal = UnpackVal(flatAttrs[i + 2])
+			if
+				typeof(target) ~= "Instance"
+				or type(attrName) ~= "string"
+				or isProtected(target)
+				or FDProtocol.INTERNAL_ATTRS[attrName]
+			then
+				continue
+			end
+			if not FDProtocol.ValuesNearlyEqual(target:GetAttribute(attrName), attrVal, EPS) then
+				local ok = pcall(function()
+					target:SetAttribute(attrName, attrVal)
+				end)
+				if ok then
+					local m = pendingEchoAttrs[target]
+					if not m then
+						m = {}
+						pendingEchoAttrs[target] = m
+					end
+					m[attrName] = attrVal
+					hasEchoAttrs = true
+					local oUid = ownerUserId[target]
+					if oUid and oUid ~= senderUid and userIdToPlayer[oUid] then
+						local s = getOwnerSync(oUid)
+						if not s.attrs then
+							s.attrs = {}
+						end
+						local am = (s.attrs :: { [Instance]: { [string]: any } })[target]
+						if not am then
+							am = {}
+							(s.attrs :: { [Instance]: { [string]: any } })[target] = am
+						end
+						am[attrName] = attrVal
+					end
+				end
+			end
+		end
+	end
+
+	-- (Destructions already processed in Step 0a before creates!)
+end)
+
+-- 60Hz Unreliable transform stream
+unreliable.OnServerEvent:Connect(function(player: Player, flatTransforms: any)
+	if type(flatTransforms) ~= "table" then
+		return
+	end
+	if FDConfig.RequireWhitelistForReplication and not FDConfig.IsPlayerTrusted(player) then
+		return
+	end
+	local cidMap = getCidMap(player)
+	local senderUid = player.UserId
+	for i = 1, #flatTransforms - 2, 3 do
+		local target = DecodeRef(flatTransforms[i], cidMap)
+		local prop = DecodeProp(flatTransforms[i + 1])
+		if
+			typeof(target) ~= "Instance"
+			or target.Parent == nil
+			or not prop
+			or not FDProtocol.STREAM_PROPS[prop]
+			or isProtected(target)
+		then
+			continue
+		end
+		local val = flatTransforms[i + 2]
+		local oUid = ownerUserId[target]
+		markServerSuppressed(target)
+		local applied = applyProperty(target, prop, val)
+		if applied then
+			local encKey = EncodeProp(prop)
+			local m = pendingUnreliableEcho[target]
+			if not m then
+				m = {}
+				pendingUnreliableEcho[target] = m
+			end
+			m[encKey] = val
+			hasUnreliableEcho = true
+			if oUid and oUid ~= senderUid and userIdToPlayer[oUid] then
+				local s = getOwnerSync(oUid)
+				if not s.unreliable then
+					s.unreliable = {}
+				end
+				local um = (s.unreliable :: { [Instance]: { [any]: any } })[target]
+				if not um then
+					um = {}
+					(s.unreliable :: { [Instance]: { [any]: any } })[target] = um
+				end
+				um[encKey] = val
+			end
+		end
+	end
+end)
+
+-- 900-byte MTU chunked UnreliableRemoteEvent helpers
+local UNRELIABLE_CHUNK_ELEMS = math.max(1, FDConfig.UnreliableEntriesPerChunk or 10) * 3
+
+local function fireUnreliableAllChunked(kind: string, list: { any })
+	local n = #list
+	if n <= UNRELIABLE_CHUNK_ELEMS then
+		unreliable:FireAllClients(kind, list)
+		return
+	end
+	local i = 1
+	while i <= n do
+		local endIdx = math.min(n, i + UNRELIABLE_CHUNK_ELEMS - 1)
+		local chunk = table.create(endIdx - i + 1)
+		local ci = 0
+		for j = i, endIdx do
+			ci += 1
+			chunk[ci] = list[j]
+		end
+		unreliable:FireAllClients(kind, chunk)
+		i = endIdx + 1
+	end
+end
+
+local function fireUnreliableClientChunked(targetPlayer: Player, kind: string, list: { any })
+	local n = #list
+	if n <= UNRELIABLE_CHUNK_ELEMS then
+		unreliable:FireClient(targetPlayer, kind, list)
+		return
+	end
+	local i = 1
+	while i <= n do
+		local endIdx = math.min(n, i + UNRELIABLE_CHUNK_ELEMS - 1)
+		local chunk = table.create(endIdx - i + 1)
+		local ci = 0
+		for j = i, endIdx do
+			ci += 1
+			chunk[ci] = list[j]
+		end
+		unreliable:FireClient(targetPlayer, kind, chunk)
+		i = endIdx + 1
+	end
+end
+
+-- 60Hz Unlimited Global Broadcast Loop
+local lastFlush = 0
+RunService.Heartbeat:Connect(function()
+	if not FDConfig.UnlimitedSpeed then
+		local now = os.clock()
+		if (now - lastFlush) < (1 / FDConfig.GetAdaptiveServerHz(playerCount)) then
+			return
+		end
+		lastFlush = now
+	end
+
+	-- 1. Flush promoted cloneTrees (tells creator to swap to the single real server instance!)
+	for player, promList in pairs(pendingPromoted) do
+		if player.Parent == Players and #promList > 0 then
+			reliable:FireClient(player, { kind = "promoted", list = promList })
+		end
+		pendingPromoted[player] = nil
+	end
+
+	-- 2. Flush raw creation ACKs
+	for player, ackList in pairs(pendingAcks) do
+		if player.Parent == Players and #ackList > 0 then
+			reliable:FireClient(player, { kind = "ack", list = ackList })
+		end
+		pendingAcks[player] = nil
+	end
+
+	-- 3. Flush notLocal rejections
+	for player, list in pairs(pendingNotLocal) do
+		if player.Parent == Players then
+			reliable:FireClient(player, { kind = "notLocal", list = list })
+		end
+		pendingNotLocal[player] = nil
+	end
+
+	-- 4. Flush global reliable echo suppression ONCE via FireAllClients()
+	if hasEchoProps or hasEchoReparents or hasEchoAttrs or hasEchoDestroys then
+		local flatProps, flatReparents, flatAttrs, destroysList = nil, nil, nil, nil
+		if hasEchoProps then
+			local list, idx = {}, 0
+			for inst, map in pairs(pendingEchoProps) do
+				for k, v in pairs(map) do
+					list[idx + 1], list[idx + 2], list[idx + 3] = inst, k, v
+					idx += 3
+				end
+				pendingEchoProps[inst] = nil
+			end
+			if idx > 0 then
+				flatProps = list
+			end
+			hasEchoProps = false
+		end
+		if hasEchoReparents then
+			local list, idx = {}, 0
+			for inst in pairs(pendingEchoReparentsSet) do
+				list[idx + 1], list[idx + 2] = inst, PackVal(pendingEchoReparents[inst])
+				idx += 2
+				pendingEchoReparents[inst] = nil
+				pendingEchoReparentsSet[inst] = nil
+			end
+			if idx > 0 then
+				flatReparents = list
+			end
+			hasEchoReparents = false
+		end
+		if hasEchoAttrs then
+			local list, idx = {}, 0
+			for inst, map in pairs(pendingEchoAttrs) do
+				for k, v in pairs(map) do
+					list[idx + 1], list[idx + 2], list[idx + 3] = inst, k, PackVal(v)
+					idx += 3
+				end
+				pendingEchoAttrs[inst] = nil
+			end
+			if idx > 0 then
+				flatAttrs = list
+			end
+			hasEchoAttrs = false
+		end
+		if hasEchoDestroys then
+			local list, idx = {}, 0
+			for inst in pairs(pendingEchoDestroys) do
+				idx += 1
+				list[idx] = inst
+				pendingEchoDestroys[inst] = nil
+			end
+			if idx > 0 then
+				destroysList = list
+			end
+			hasEchoDestroys = false
+		end
+		if flatProps or flatReparents or flatAttrs or destroysList then
+			reliable:FireAllClients({
+				kind = "echo",
+				props = flatProps,
+				reparents = flatReparents,
+				attrs = flatAttrs,
+				destroys = destroysList,
+			})
+		end
+	end
+
+	-- 5. Flush global unreliable echo ONCE via chunked FireAllClients()
+	if hasUnreliableEcho then
+		local list, idx = {}, 0
+		for inst, map in pairs(pendingUnreliableEcho) do
+			for k, v in pairs(map) do
+				list[idx + 1], list[idx + 2], list[idx + 3] = inst, k, v
+				idx += 3
+			end
+			pendingUnreliableEcho[inst] = nil
+		end
+		hasUnreliableEcho = false
+		if idx > 0 then
+			fireUnreliableAllChunked("echo", list)
+		end
+	end
+
+	-- 6. Flush ownerSync
+	for uid, sync in pairs(pendingOwnerSync) do
+		pendingOwnerSync[uid] = nil
+		local owner = userIdToPlayer[uid]
+		if not owner or owner.Parent ~= Players then
+			continue
+		end
+		local flatProps, flatReparents, flatAttrs, destroysList = nil, nil, nil, nil
+		if sync.props then
+			local list, idx = {}, 0
+			for inst, map in pairs(sync.props) do
+				for k, v in pairs(map) do
+					list[idx + 1], list[idx + 2], list[idx + 3] = inst, k, v
+					idx += 3
+				end
+			end
+			if idx > 0 then
+				flatProps = list
+			end
+		end
+		if sync.reparents and sync.reparentsSet then
+			local list, idx = {}, 0
+			for inst in pairs(sync.reparentsSet) do
+				list[idx + 1], list[idx + 2] = inst, PackVal(sync.reparents[inst])
+				idx += 2
+			end
+			if idx > 0 then
+				flatReparents = list
+			end
+		end
+		if sync.attrs then
+			local list, idx = {}, 0
+			for inst, map in pairs(sync.attrs) do
+				for k, v in pairs(map) do
+					list[idx + 1], list[idx + 2], list[idx + 3] = inst, k, PackVal(v)
+					idx += 3
+				end
+			end
+			if idx > 0 then
+				flatAttrs = list
+			end
+		end
+		if sync.destroys then
+			local list, idx = {}, 0
+			for inst in pairs(sync.destroys) do
+				idx += 1
+				list[idx] = inst
+			end
+			if idx > 0 then
+				destroysList = list
+			end
+		end
+		if flatProps or flatReparents or flatAttrs or destroysList then
+			reliable:FireClient(owner, {
+				kind = "ownerSync",
+				props = flatProps,
+				reparents = flatReparents,
+				attrs = flatAttrs,
+				destroys = destroysList,
+			})
+		end
+		if sync.unreliable then
+			local uList, uIdx = {}, 0
+			for inst, map in pairs(sync.unreliable) do
+				for k, v in pairs(map) do
+					uList[uIdx + 1], uList[uIdx + 2], uList[uIdx + 3] = inst, k, v
+					uIdx += 3
+				end
+			end
+			if uIdx > 0 then
+				fireUnreliableClientChunked(owner, "ownerSync", uList)
+			end
+		end
+	end
+end)
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="LocalScript" referent="4">
+      <Properties>
+        <string name="Name">FDClient</string>
+        <bool name="Disabled">true</bool>
+        <string name="Source"><![CDATA[--!strict
+-- FDClient v2: Clean, Unlimited-Speed (60Hz) Filtering Disabled Emulator Client
+-- - Single-Instance Server Promotion (`cloneTree`) for cloned Cars, Tools, Doors, NPCs, & Props
+-- - 60Hz unlimited mirror engine for raw Instance.new() & 2012-2017 Legacy Roblox Scripts
+-- - 900-byte MTU chunked UnreliableRemoteEvent + zero-hole dense wire arrays
+-- - C++ MoveTo/PivotTo/ScaleTo scanner + multi-part AssemblyRootPart physics sync
+-- - Zero-fling RightGrip/Tool/Armor stabilization + cross-client Prompt/Touched/Seat/Child forwarding
+
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+if workspace:GetAttribute("FilteringEnabled") == true then
+	return
+end
+
+local localPlayer = Players.LocalPlayer
+if not localPlayer then
+	return
+end
+
+if localPlayer:GetAttribute("_FD_ClientLoaded") then
+	local parent = script.Parent
+	if parent and parent.Name == "_FD_Bootstrap" then
+		parent:Destroy()
+	end
+	return
+end
+localPlayer:SetAttribute("_FD_ClientLoaded", true)
+
+local fdFolder = ReplicatedStorage:WaitForChild("FD", 15)
+if not fdFolder then
+	return
+end
+
+local FDConfig = require(fdFolder:WaitForChild("FDConfig") :: ModuleScript)
+local FDProtocol = require(fdFolder:WaitForChild("FDProtocol") :: ModuleScript)
+
+local reliable = fdFolder:WaitForChild(FDProtocol.RELIABLE_NAME) :: RemoteEvent
+local unreliable = fdFolder:WaitForChild(FDProtocol.UNRELIABLE_NAME) :: UnreliableRemoteEvent
+
+warn("THIS IS A FILTERING DISABLED GAME!")
+
+-- Display on-screen Filtering Disabled warning banner
+if FDConfig.ShowWarningBanner ~= false then
+	task.spawn(function()
+		local pGui = localPlayer:WaitForChild("PlayerGui", 10)
+		if not pGui or pGui:FindFirstChild("_FD_WarningBanner") then
+			return
+		end
+
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "_FD_WarningBanner"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = false
+		gui.DisplayOrder = 1000
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+		local banner = Instance.new("Frame")
+		banner.Name = "Banner"
+		banner.AnchorPoint = Vector2.new(0.5, 0)
+		banner.Position = UDim2.new(0.5, 0, 0, 10)
+		banner.Size = UDim2.new(0.9, 0, 0, 44)
+		banner.BackgroundColor3 = Color3.fromRGB(28, 12, 12)
+		banner.BackgroundTransparency = 0.12
+		banner.Active = false
+		banner.Parent = gui
+
+		local sizeConstraint = Instance.new("UISizeConstraint")
+		sizeConstraint.MaxSize = Vector2.new(880, 56)
+		sizeConstraint.MinSize = Vector2.new(260, 36)
+		sizeConstraint.Parent = banner
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 8)
+		corner.Parent = banner
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(255, 70, 70)
+		stroke.Thickness = 2
+		stroke.Parent = banner
+
+		local label = Instance.new("TextLabel")
+		label.Name = "WarningText"
+		label.Size = UDim2.new(1, -20, 1, -8)
+		label.Position = UDim2.fromOffset(10, 4)
+		label.BackgroundTransparency = 1
+		label.Font = Enum.Font.GothamBold
+		label.Text = FDConfig.WarningBannerText
+			or "THIS GAME IS FILTERING DISABLED DO NOT ABUSE IT OR ELSE YOU WILL GET BANNED"
+		label.TextColor3 = Color3.fromRGB(255, 225, 90)
+		label.TextScaled = true
+		label.TextWrapped = true
+		label.Active = false
+		label.Parent = banner
+
+		local textSizeConstraint = Instance.new("UITextSizeConstraint")
+		textSizeConstraint.MaxTextSize = 18
+		textSizeConstraint.MinTextSize = 10
+		textSizeConstraint.Parent = label
+
+		if localPlayer:GetAttribute("_FD_Trusted") == true then
+			local badge = Instance.new("TextLabel")
+			badge.Name = "TrustedBadge"
+			badge.AnchorPoint = Vector2.new(0.5, 0)
+			badge.Position = UDim2.new(0.5, 0, 1, 6)
+			badge.Size = UDim2.fromOffset(160, 22)
+			badge.BackgroundColor3 = Color3.fromRGB(16, 70, 32)
+			badge.BackgroundTransparency = 0.15
+			badge.Font = Enum.Font.GothamBold
+			badge.Text = "FD TRUSTED USER"
+			badge.TextColor3 = Color3.fromRGB(120, 255, 150)
+			badge.TextSize = 12
+			badge.Active = false
+			badge.Parent = banner
+
+			local bCorner = Instance.new("UICorner")
+			bCorner.CornerRadius = UDim.new(0, 6)
+			bCorner.Parent = badge
+		end
+
+		gui.Parent = pGui
+
+		task.delay(10, function()
+			if not gui.Parent then
+				return
+			end
+			local info = TweenInfo.new(0.8, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+			TweenService:Create(banner, info, { BackgroundTransparency = 1 }):Play()
+			TweenService:Create(stroke, info, { Transparency = 1 }):Play()
+			TweenService:Create(label, info, { TextTransparency = 1 }):Play()
+			local badge = banner:FindFirstChild("TrustedBadge")
+			if badge and badge:IsA("TextLabel") then
+				TweenService:Create(badge, info, { BackgroundTransparency = 1, TextTransparency = 1 }):Play()
+			end
+			task.delay(0.9, function()
+				if gui.Parent then
+					gui:Destroy()
+				end
+			end)
+		end)
+	end)
+end
+
+local localStash = fdFolder:FindFirstChild(FDProtocol.STASH_NAME) :: Folder?
+if not localStash then
+	local folder = Instance.new("Folder")
+	folder.Name = FDProtocol.STASH_NAME
+	folder.Parent = fdFolder
+	localStash = folder
+end
+assert(localStash ~= nil, "Failed to create FD_LocalStash folder")
+
+local toolHoldersFolder: Instance? = ReplicatedStorage:FindFirstChild(FDProtocol.TOOL_HOLDERS_NAME)
+ReplicatedStorage.ChildAdded:Connect(function(child)
+	if child.Name == FDProtocol.TOOL_HOLDERS_NAME then
+		toolHoldersFolder = child
+	end
+end)
+
+local ATTR_SID = FDProtocol.ATTR_SID
+local ATTR_OWNER = FDProtocol.ATTR_OWNER
+local ATTR_CID = FDProtocol.ATTR_CID
+local EPS = FDConfig.NumericEpsilon
+local ECHO_WINDOW = FDConfig.EchoSuppressWindow
+local STREAM_INTERVAL = if FDConfig.UnlimitedSpeed then 0 else (1 / math.max(1, FDConfig.TransformStreamHz))
+local SETTLE_TIME = FDConfig.TransformSettleSeconds
+local UNRELIABLE_CHUNK_ELEMS = math.max(1, FDConfig.UnreliableEntriesPerChunk or 10) * 3
+local MY_USER_ID = localPlayer.UserId
+local EncodeProp = FDProtocol.EncodeProp
+local DecodeProp = FDProtocol.DecodeProp
+local PackVal = FDProtocol.PackVal
+local UnpackVal = FDProtocol.UnpackVal
+
+local STREAMING_ENABLED = false
+do
+	local ok, val = pcall(function()
+		return workspace.StreamingEnabled
+	end)
+	if ok and val == true then
+		STREAMING_ENABLED = true
+	end
+end
+
+local playerCount = #Players:GetPlayers()
+Players.PlayerAdded:Connect(function()
+	playerCount += 1
+end)
+Players.PlayerRemoving:Connect(function()
+	playerCount = math.max(1, playerCount - 1)
+end)
+
+local ownPlayerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+local ownPlayerScripts = localPlayer:FindFirstChildOfClass("PlayerScripts")
+localPlayer.ChildAdded:Connect(function(child)
+	if child:IsA("PlayerGui") then
+		ownPlayerGui = child
+	elseif child:IsA("PlayerScripts") then
+		ownPlayerScripts = child
+	end
+end)
+
+-- O(1) Tracking state
+local seenServerSids: { [number]: boolean } = {}
+local knownServerBySid: { [number]: Instance } = setmetatable({}, { __mode = "v" }) :: any
+local trackedServer: { [Instance]: { RBXScriptConnection } } = {}
+local trackedLocal: { [Instance]: { cid: number, conns: { RBXScriptConnection } } } = {}
+local cidToLocal: { [number]: Instance } = setmetatable({}, { __mode = "v" }) :: any
+local localToServer: { [Instance]: Instance } = setmetatable({}, { __mode = "kv" }) :: any
+local serverToLocal: { [Instance]: Instance } = setmetatable({}, { __mode = "kv" }) :: any
+local stashedMirrors: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local promotedPending: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local lastKnownParent: { [Instance]: Instance } = setmetatable({}, { __mode = "kv" }) :: any
+local explicitlyDestroyed: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local nextCid = 0
+
+-- Weak-key echo suppression & C++ transform watchers
+local echoProps: { [Instance]: { [string]: { val: any, expire: number } } } = setmetatable({}, { __mode = "k" }) :: any
+local echoReparents: { [Instance]: { parent: Instance?, expire: number } } = setmetatable({}, { __mode = "k" }) :: any
+local echoDestroys: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
+local echoAttrs: { [Instance]: { [string]: { val: any, expire: number } } } = setmetatable({}, { __mode = "k" }) :: any
+type AuthorLock = { val: any, expire: number, history: { any }, head: number }
+local localAuthorLock: { [Instance]: { [string]: AuthorLock } } = setmetatable({}, { __mode = "k" }) :: any
+-- Exact Deferred-safe suppression ref-counter: stays active through Deferred Batch 1
+-- (where Changed signals fire) and clears in Deferred Batch 2 (same frame) without dropping 60ms of animation!
+local suppressCount: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
+local suppressingInstance: { [Instance]: boolean } = setmetatable({}, {
+	__index = function(_, inst: Instance): boolean?
+		local c = suppressCount[inst]
+		if c and c > 0 then
+			return true
+		end
+		return nil
+	end,
+	__newindex = function(_, inst: Instance, val: any)
+		if val == true then
+			suppressCount[inst] = (suppressCount[inst] or 0) + 1
+			task.defer(function()
+				task.defer(function()
+					local c = (suppressCount[inst] or 1) - 1
+					if c <= 0 then
+						suppressCount[inst] = nil
+					else
+						suppressCount[inst] = c
+					end
+				end)
+			end)
+		end
+	end,
+}) :: any
+
+local pendingCreates: { Instance } = {}
+local pendingCreatesSet: { [Instance]: boolean } = {}
+local cloneSource: { [Instance]: Instance } = setmetatable({}, { __mode = "kv" }) :: any
+
+local localPartsList: { BasePart } = {}
+local localPartsSet: { [BasePart]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local recentLocalParts: { [BasePart]: number } = setmetatable({}, { __mode = "k" }) :: any
+local lastPartCF: { [BasePart]: CFrame } = setmetatable({}, { __mode = "k" }) :: any
+local unanchoredNeedsSettle: { [BasePart]: number } = setmetatable({}, { __mode = "k" }) :: any
+local localPartsCursor = 1
+
+local trackedModelsList: { Model } = {}
+local trackedModelsSet: { [Model]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local lastModelScale: { [Model]: number } = setmetatable({}, { __mode = "k" }) :: any
+local lastServerModelPivot: { [Model]: CFrame } = setmetatable({}, { __mode = "k" }) :: any
+local modelsCursor = 1
+
+local queuedProps: { [Instance]: { [string]: any } } = {}
+local queuedReparents: { [Instance]: Instance? } = {}
+local queuedReparentsSet: { [Instance]: boolean } = {}
+local queuedDestroys: { any } = {}
+local queuedDestroysInstSet: { [Instance]: boolean } = {}
+local queuedAttrs: { [Instance]: { [string]: any } } = {}
+
+type StreamState = { lastVal: any, lastChangeTime: number, lastSentTime: number, dirty: boolean, needsSettle: boolean }
+local streamStates: { [Instance]: { [string]: StreamState } } = setmetatable({}, { __mode = "k" }) :: any
+
+local hookServerInstance: (Instance) -> ()
+
+local function fireUnreliableServerChunked(list: { any })
+	local n = #list
+	if n <= UNRELIABLE_CHUNK_ELEMS then
+		unreliable:FireServer(list)
+		return
+	end
+	local i = 1
+	while i <= n do
+		local endIdx = math.min(n, i + UNRELIABLE_CHUNK_ELEMS - 1)
+		local chunk = table.create(endIdx - i + 1)
+		local ci = 0
+		for j = i, endIdx do
+			ci += 1
+			chunk[ci] = list[j]
+		end
+		unreliable:FireServer(chunk)
+		i = endIdx + 1
+	end
+end
+
+-- Global stash guard + cross-client child forwarding onto visible localObj
+localStash.ChildRemoved:Connect(function(child)
+	if stashedMirrors[child] and child.Parent ~= nil and child.Parent ~= localStash then
+		task.defer(function()
+			if stashedMirrors[child] and child.Parent ~= nil and child.Parent ~= localStash then
+				pcall(function()
+					child.Parent = localStash
+				end)
+			end
+		end)
+	end
+end)
+
+localStash.DescendantAdded:Connect(function(desc)
+	if stashedMirrors[desc] then
+		return
+	end
+	local ownerId = desc:GetAttribute(ATTR_OWNER)
+	if type(ownerId) == "number" and ownerId == MY_USER_ID then
+		return
+	end
+	local par = desc.Parent
+	if par and par ~= localStash then
+		local localTarget = serverToLocal[par]
+		if localTarget and localTarget.Parent ~= nil then
+			task.defer(function()
+				if desc.Parent == par and not stashedMirrors[desc] and localTarget.Parent ~= nil then
+					local sid = desc:GetAttribute(ATTR_SID)
+					if type(sid) == "number" then
+						seenServerSids[sid] = true
+						knownServerBySid[sid] = desc
+					end
+					suppressingInstance[desc] = true
+					pcall(function()
+						desc.Parent = localTarget
+					end)
+					suppressingInstance[desc] = nil
+					hookServerInstance(desc)
+				end
+			end)
+		end
+	end
+end)
+
+local function isInLocalOnlySubtree(inst: Instance): boolean
+	if FDProtocol.IsProtectedFD(inst, fdFolder) or inst:IsA("Camera") then
+		return true
+	end
+	if inst.Name == "_FD_WarningBanner" or inst:FindFirstAncestor("_FD_WarningBanner") ~= nil then
+		return true
+	end
+	if toolHoldersFolder and (inst == toolHoldersFolder or inst:IsDescendantOf(toolHoldersFolder)) then
+		return true
+	end
+	local cam = workspace.CurrentCamera
+	if cam and (inst == cam or inst:IsDescendantOf(cam)) then
+		return true
+	end
+	if
+		not FDConfig.ReplicateOwnPlayerGui
+		and ownPlayerGui
+		and (inst == ownPlayerGui or inst:IsDescendantOf(ownPlayerGui))
+	then
+		return true
+	end
+	if ownPlayerScripts and (inst == ownPlayerScripts or inst:IsDescendantOf(ownPlayerScripts)) then
+		return true
+	end
+	return false
+end
+
+local function isLikelyStreamedOut(inst: Instance): boolean
+	if not FDConfig.StreamingSafeMode or not STREAMING_ENABLED or not trackedServer[inst] then
+		return false
+	end
+	-- Roblox DevForum engine rule: `Instance.Destroying` fires ONLY on real `:Destroy()`, NEVER on stream-out!
+	if explicitlyDestroyed[inst] then
+		return false
+	end
+	local safeRadius = FDConfig.StreamingSafeRadius or 64
+	if safeRadius <= 0 then
+		return false
+	end
+
+	-- Walk up lastKnownParent chain to find the owning BasePart or Model (protects Decals, Textures, SpecialMeshes, Welds, etc.!)
+	local spatialTarget: Instance? = inst
+	local prevParent = lastKnownParent[inst]
+	if prevParent and not prevParent:IsDescendantOf(game) then
+		-- Our parent ALSO left the DataModel at the same time (classic StreamingEnabled container stream-out!)
+		return true
+	end
+	local hops = 0
+	while spatialTarget and hops < 12 do
+		if spatialTarget:IsA("BasePart") or spatialTarget:IsA("Model") then
+			break
+		end
+		local nextPar = spatialTarget.Parent or lastKnownParent[spatialTarget]
+		if nextPar and not nextPar:IsDescendantOf(game) then
+			return true
+		end
+		spatialTarget = nextPar
+		hops += 1
+	end
+
+	local refPos: Vector3? = nil
+	local char = localPlayer.Character
+	if char then
+		local root = char:FindFirstChild("HumanoidRootPart")
+		if root and root:IsA("BasePart") then
+			refPos = root.Position
+		end
+	end
+	if not refPos and workspace.CurrentCamera then
+		refPos = workspace.CurrentCamera.CFrame.Position
+	end
+	if not refPos then
+		return false
+	end
+
+	local instPos: Vector3? = nil
+	if spatialTarget and spatialTarget:IsA("BasePart") then
+		instPos = spatialTarget.Position
+	elseif spatialTarget and spatialTarget:IsA("Model") then
+		local ok, piv = pcall(spatialTarget.GetPivot, spatialTarget)
+		if ok and typeof(piv) == "CFrame" then
+			instPos = piv.Position
+		end
+	end
+	return instPos ~= nil and (instPos - refPos).Magnitude >= safeRadius
+end
+
+local function disconnectList(conns: { RBXScriptConnection })
+	for i = 1, #conns do
+		conns[i]:Disconnect()
+	end
+end
+
+local function cleanupInstanceState(inst: Instance)
+	local sConns = trackedServer[inst]
+	if sConns then
+		disconnectList(sConns)
+		trackedServer[inst] = nil
+	end
+	local lRec = trackedLocal[inst]
+	if lRec then
+		disconnectList(lRec.conns)
+		trackedLocal[inst] = nil
+	end
+	queuedProps[inst] = nil
+	queuedReparents[inst] = nil
+	queuedReparentsSet[inst] = nil
+	queuedAttrs[inst] = nil
+	streamStates[inst] = nil
+	cloneSource[inst] = nil
+	promotedPending[inst] = nil
+	if inst:IsA("BasePart") then
+		localPartsSet[inst] = nil
+		recentLocalParts[inst] = nil
+		lastPartCF[inst] = nil
+		unanchoredNeedsSettle[inst] = nil
+	elseif inst:IsA("Model") then
+		trackedModelsSet[inst] = nil
+		lastModelScale[inst] = nil
+		lastServerModelPivot[inst] = nil
+	end
+end
+
+local function getTargetRef(inst: Instance): any
+	local serverMirror = localToServer[inst]
+	if serverMirror then
+		return serverMirror
+	end
+	local lRec = trackedLocal[inst]
+	if lRec then
+		return { __fdRef = lRec.cid }
+	end
+	return inst
+end
+
+local function encodeValue(val: any): any
+	return if typeof(val) == "Instance" then getTargetRef(val) else val
+end
+
+local function neutralizeStashedSingle(obj: Instance)
+	stashedMirrors[obj] = true
+	if obj:IsA("JointInstance") or obj:IsA("WeldConstraint") then
+		pcall(function()
+			(obj :: any).Enabled = false
+			(obj :: any).Part0 = nil
+			(obj :: any).Part1 = nil
+		end)
+	elseif obj:IsA("Constraint") then
+		pcall(function()
+			obj.Enabled = false
+		end)
+	elseif obj:IsA("BasePart") then
+		pcall(function()
+			obj.CanCollide = false
+			obj.CanTouch = false
+			obj.CanQuery = false
+			obj.Massless = true
+			obj.RootPriority = -127
+		end)
+	elseif obj:IsA("Sound") then
+		pcall(function()
+			obj.Volume = 0
+			obj:Stop()
+		end)
+	elseif obj:IsA("BaseScript") then
+		pcall(function()
+			obj.Disabled = true
+		end)
+	end
+end
+
+local function severStashedRightGrips()
+	local char = localPlayer.Character
+	if not char then
+		return
+	end
+	for _, limbName in ipairs({ "Right Arm", "RightHand" }) do
+		local limb = char:FindFirstChild(limbName)
+		if limb then
+			for _, child in ipairs(limb:GetChildren()) do
+				if child.Name == "RightGrip" and child:IsA("Weld") then
+					if
+						(child.Part1 and stashedMirrors[child.Part1]) or (child.Part0 and stashedMirrors[child.Part0])
+					then
+						pcall(function()
+							child.Enabled = false
+							child.Part0 = nil
+							child.Part1 = nil
+							child:Destroy()
+						end)
+					end
+				end
+			end
+		end
+	end
+end
+
+local hiddenToolGuard: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+
+local function hideInPlaceToolProxySingle(obj: Instance)
+	stashedMirrors[obj] = true
+	if obj:IsA("BasePart") then
+		pcall(function()
+			obj.Transparency = 1
+			obj.CanCollide = false
+			obj.CanTouch = false
+			obj.CanQuery = false
+			obj.CastShadow = false
+			obj.Massless = true
+			obj.RootPriority = -127
+		end)
+		if not hiddenToolGuard[obj] then
+			hiddenToolGuard[obj] = true
+			obj:GetPropertyChangedSignal("Transparency"):Connect(function()
+				if stashedMirrors[obj] and obj.Transparency < 1 then
+					pcall(function()
+						obj.Transparency = 1
+					end)
+				end
+			end)
+			obj:GetPropertyChangedSignal("CanCollide"):Connect(function()
+				if stashedMirrors[obj] and obj.CanCollide then
+					pcall(function()
+						obj.CanCollide = false
+					end)
+				end
+			end)
+		end
+	elseif obj:IsA("Decal") or obj:IsA("Texture") then
+		pcall(function()
+			obj.Transparency = 1
+		end)
+		if not hiddenToolGuard[obj] then
+			hiddenToolGuard[obj] = true
+			obj:GetPropertyChangedSignal("Transparency"):Connect(function()
+				if stashedMirrors[obj] and obj.Transparency < 1 then
+					pcall(function()
+						obj.Transparency = 1
+					end)
+				end
+			end)
+		end
+	elseif
+		obj:IsA("ParticleEmitter")
+		or obj:IsA("Fire")
+		or obj:IsA("Smoke")
+		or obj:IsA("Sparkles")
+		or obj:IsA("Trail")
+		or obj:IsA("Beam")
+		or obj:IsA("Light")
+		or obj:IsA("BillboardGui")
+		or obj:IsA("SurfaceGui")
+		or obj:IsA("Highlight")
+	then
+		pcall(function()
+			(obj :: any).Enabled = false
+		end)
+		if not hiddenToolGuard[obj] then
+			hiddenToolGuard[obj] = true
+			obj:GetPropertyChangedSignal("Enabled"):Connect(function()
+				if stashedMirrors[obj] and (obj :: any).Enabled then
+					pcall(function()
+						(obj :: any).Enabled = false
+					end)
+				end
+			end)
+		end
+	elseif obj:IsA("Sound") then
+		pcall(function()
+			obj.Volume = 0
+			obj:Stop()
+		end)
+		if not hiddenToolGuard[obj] then
+			hiddenToolGuard[obj] = true
+			obj:GetPropertyChangedSignal("Volume"):Connect(function()
+				if stashedMirrors[obj] and obj.Volume > 0 then
+					pcall(function()
+						obj.Volume = 0
+					end)
+				end
+			end)
+			obj.Played:Connect(function()
+				if stashedMirrors[obj] then
+					pcall(function()
+						obj.Volume = 0
+						obj:Stop()
+					end)
+				end
+			end)
+		end
+	end
+end
+
+local function isInsideToolProxy(inst: Instance): boolean
+	local curr: Instance? = inst
+	while curr and curr ~= game do
+		if curr:GetAttribute("_FD_ToolProxy") == true then
+			return true
+		end
+		curr = curr.Parent
+	end
+	return false
+end
+
+local function stashOwnServerMirror(serverInst: Instance, cid: number?)
+	stashedMirrors[serverInst] = true
+	if cid then
+		local localObj = cidToLocal[cid]
+		if localObj then
+			localToServer[localObj] = serverInst
+			serverToLocal[serverInst] = localObj
+		end
+	end
+	if isInsideToolProxy(serverInst) then
+		-- Keep Tool Proxy IN PLACE (never rip out to ReplicatedStorage -> zero cross-container welds, zero flings!)
+		-- Lock Transparency/Enabled/Sound AND watch DescendantAdded so Client 1 NEVER sees a 2nd item!
+		hideInPlaceToolProxySingle(serverInst)
+		for _, desc in ipairs(serverInst:GetDescendants()) do
+			hideInPlaceToolProxySingle(desc)
+		end
+		if not hiddenToolGuard[serverInst] then
+			hiddenToolGuard[serverInst] = true
+			serverInst.DescendantAdded:Connect(function(desc)
+				if stashedMirrors[serverInst] then
+					hideInPlaceToolProxySingle(desc)
+				end
+			end)
+		end
+		return
+	end
+	neutralizeStashedSingle(serverInst)
+	for _, desc in ipairs(serverInst:GetDescendants()) do
+		neutralizeStashedSingle(desc)
+	end
+	if serverInst:IsA("Tool") or serverInst:IsA("BasePart") then
+		severStashedRightGrips()
+	end
+	if serverInst.Parent ~= localStash then
+		pcall(function()
+			serverInst.Parent = localStash
+		end)
+	end
+end
+
+local function isAttachedToPlayerCharacter(part: BasePart): boolean
+	if FDProtocol.IsPlayerCharacterModel(FDProtocol.FindCharacterModel(part), Players) then
+		return true
+	end
+	local root = part.AssemblyRootPart
+	if root and root ~= part and FDProtocol.IsPlayerCharacterModel(FDProtocol.FindCharacterModel(root), Players) then
+		return true
+	end
+	return false
+end
+
+local function stabilizeLocalCharacterPart(part: BasePart, charModel: Model?)
+	suppressingInstance[part] = true
+	FDProtocol.StabilizeCharacterPart(part, charModel)
+	suppressingInstance[part] = nil
+	unanchoredNeedsSettle[part] = nil
+end
+
+local function stabilizeLocalJoint(joint: Instance)
+	if not (joint:IsA("JointInstance") or joint:IsA("WeldConstraint")) then
+		return
+	end
+	local p0: BasePart?, p1: BasePart? = (joint :: any).Part0, (joint :: any).Part1
+	if not p0 or not p1 then
+		return
+	end
+	local c0, c1 = FDProtocol.FindCharacterModel(p0), FDProtocol.FindCharacterModel(p1)
+	local char = c0 or c1
+	if char then
+		FDProtocol.PinCharacterRootPriority(char)
+		stabilizeLocalCharacterPart(p0, c0)
+		stabilizeLocalCharacterPart(p1, c1)
+	end
+end
+
+-- Decides whether a cloned template should be promoted to a SINGLE REAL SERVER INSTANCE (`cloneTree`)
+local function isPromotableInteractiveClone(inst: Instance): boolean
+	if not (inst:IsA("Model") or inst:IsA("Tool") or inst:IsA("Accoutrement")) then
+		return false
+	end
+	if inst:IsA("Tool") or inst:IsA("Accoutrement") then
+		return true
+	end
+	for _, desc in ipairs(inst:GetDescendants()) do
+		if
+			desc:IsA("LuaSourceContainer")
+			or desc:IsA("VehicleSeat")
+			or desc:IsA("Seat")
+			or desc:IsA("ClickDetector")
+			or desc:IsA("ProximityPrompt")
+			or desc:IsA("Humanoid")
+		then
+			return true
+		end
+	end
+	return false
+end
+
+local function isEchoSuppressedProp(inst: Instance, prop: string, val: any): boolean
+	local map = echoProps[inst]
+	if not map then
+		return false
+	end
+	local rec = map[prop]
+	if not rec then
+		return false
+	end
+	if os.clock() > rec.expire then
+		map[prop] = nil
+		return false
+	end
+	return FDProtocol.ValuesNearlyEqual(rec.val, val, EPS)
+end
+
+local function isEchoSuppressedAttr(inst: Instance, attrName: string, val: any): boolean
+	local map = echoAttrs[inst]
+	if not map then
+		return false
+	end
+	local rec = map[attrName]
+	if not rec then
+		return false
+	end
+	if os.clock() > rec.expire then
+		map[attrName] = nil
+		return false
+	end
+	return FDProtocol.ValuesNearlyEqual(rec.val, val, EPS)
+end
+
+local function queuePropertyChange(inst: Instance, rawProp: string)
+	if
+		suppressingInstance[inst]
+		or stashedMirrors[inst]
+		or promotedPending[inst]
+		or FDProtocol.IGNORED_PROPS[rawProp]
+	then
+		return
+	end
+	if not FDConfig.ReplicateSounds and inst:IsA("Sound") then
+		return
+	end
+	-- Never replicate LocalPlayer's own Humanoid.Jump: Roblox already replicates jumping natively;
+	-- sending Jump through FD causes delayed server echo -> phantom/double jumping!
+	if inst:IsA("Humanoid") and rawProp == "Jump" then
+		local ownChar = localPlayer.Character
+		if ownChar and inst:IsDescendantOf(ownChar) then
+			return
+		end
+	end
+
+	local prop = rawProp
+	if inst:IsA("Tool") then
+		prop = FDProtocol.TOOL_PROP_ALIAS[rawProp] or rawProp
+	elseif inst:IsA("Sound") then
+		prop = FDProtocol.SOUND_PROP_ALIAS[rawProp] or rawProp
+	elseif
+		inst:IsA("SelectionBox")
+		or inst:IsA("SelectionSphere")
+		or inst:IsA("SelectionPartLasso")
+		or inst:IsA("SelectionPointLasso")
+		or inst:IsA("SurfaceSelection")
+	then
+		prop = FDProtocol.SELECTION_PROP_ALIAS[rawProp] or rawProp
+	elseif inst:IsA("BasePart") then
+		prop = FDProtocol.BASEPART_PROP_ALIAS[rawProp] or rawProp
+		if prop == "CFrame" then
+			local root = inst.AssemblyRootPart
+			if
+				root
+				and root ~= inst
+				and FDProtocol.IsPlayerCharacterModel(FDProtocol.FindCharacterModel(root), Players)
+			then
+				return
+			end
+			local char = FDProtocol.FindCharacterModel(inst)
+			if FDProtocol.IsPlayerCharacterModel(char, Players) and char ~= nil then
+				if
+					inst.Name ~= "HumanoidRootPart"
+					and not FDProtocol.IsCoreCharacterLimb(inst, char)
+					and (#inst:GetJoints() > 0 or inst:FindFirstAncestorOfClass("Tool") ~= nil)
+				then
+					return
+				end
+			end
+			lastPartCF[inst] = inst.CFrame
+		end
+	end
+
+	if (prop == "Part0" or prop == "Part1") and (inst:IsA("JointInstance") or inst:IsA("WeldConstraint")) then
+		stabilizeLocalJoint(inst)
+	end
+
+	local ok, val = pcall(function()
+		return (inst :: any)[prop]
+	end)
+	if not ok then
+		return
+	end
+	if trackedServer[inst] then
+		local now = os.clock()
+		local locks = localAuthorLock[inst]
+		local lock = if locks then locks[prop] else nil
+		local isStaleSelfEcho = false
+		if lock and now <= lock.expire and not FDProtocol.ValuesNearlyEqual(val, lock.val, EPS) then
+			for hi = 1, #lock.history do
+				if FDProtocol.ValuesNearlyEqual(val, lock.history[hi], EPS) then
+					isStaleSelfEcho = true
+					break
+				end
+			end
+		end
+
+		if isStaleSelfEcho or isEchoSuppressedProp(inst, prop, val) then
+			-- Anti-Jitter Prediction Lock (works even if Unreliable echo packet arrived late or dropped!):
+			-- Immediately restores Client 1's latest local frame so hands, hammer, neck, & body NEVER shake!
+			if lock and now <= lock.expire and not FDProtocol.ValuesNearlyEqual(val, lock.val, EPS) then
+				suppressingInstance[inst] = true
+				pcall(function()
+					(inst :: any)[prop] = lock.val
+				end)
+				suppressingInstance[inst] = nil
+			end
+			return
+		end
+
+		if FDProtocol.STREAM_PROPS[prop] then
+			if not locks then
+				locks = {}
+				localAuthorLock[inst] = locks
+			end
+			if not lock then
+				locks[prop] = { val = val, expire = now + 0.4, history = { val }, head = 1 }
+			else
+				lock.val = val
+				lock.expire = now + 0.4
+				local nextHead = (lock.head % 12) + 1
+				lock.head = nextHead
+				lock.history[nextHead] = val
+			end
+		end
+	end
+
+	if FDProtocol.STREAM_PROPS[prop] then
+		local now = os.clock()
+		local instStreams = streamStates[inst]
+		if not instStreams then
+			instStreams = {}
+			streamStates[inst] = instStreams
+		end
+		local st = instStreams[prop]
+		if not st or (now - st.lastChangeTime) > 0.15 then
+			instStreams[prop] =
+				{ lastVal = val, lastChangeTime = now, lastSentTime = 0, dirty = false, needsSettle = false }
+			local pMap = queuedProps[inst]
+			if not pMap then
+				pMap = {}
+				queuedProps[inst] = pMap
+			end
+			pMap[prop] = PackVal(val)
+		else
+			st.lastVal = val
+			st.lastChangeTime = now
+			st.dirty = true
+			st.needsSettle = true
+		end
+		return
+	end
+
+	if prop == "Anchored" and inst:IsA("BasePart") and trackedLocal[inst] then
+		lastPartCF[inst] = inst.CFrame
+		recentLocalParts[inst] = os.clock() + 4.0
+	end
+
+	local pMap = queuedProps[inst]
+	if not pMap then
+		pMap = {}
+		queuedProps[inst] = pMap
+	end
+	pMap[prop] = PackVal(val)
+end
+
+local function queueAttributeChange(inst: Instance, attrName: string)
+	if
+		not FDConfig.ReplicateAttributes
+		or suppressingInstance[inst]
+		or stashedMirrors[inst]
+		or promotedPending[inst]
+		or FDProtocol.INTERNAL_ATTRS[attrName]
+	then
+		return
+	end
+	local val = inst:GetAttribute(attrName)
+	if trackedServer[inst] and isEchoSuppressedAttr(inst, attrName, val) then
+		return
+	end
+	local aMap = queuedAttrs[inst]
+	if not aMap then
+		aMap = {}
+		queuedAttrs[inst] = aMap
+	end
+	aMap[attrName] = PackVal(val)
+end
+
+local function handleParentChanged(inst: Instance)
+	if suppressingInstance[inst] or stashedMirrors[inst] or promotedPending[inst] then
+		return
+	end
+	local newParent = inst.Parent
+
+	if newParent == nil then
+		local exp = echoDestroys[inst]
+		if (exp and os.clock() <= exp) or isLikelyStreamedOut(inst) then
+			cleanupInstanceState(inst)
+			return
+		end
+		if pendingCreatesSet[inst] then
+			pendingCreatesSet[inst] = nil
+		elseif not queuedDestroysInstSet[inst] then
+			queuedDestroysInstSet[inst] = true
+			table.insert(queuedDestroys, getTargetRef(inst))
+		end
+		local mirror = localToServer[inst]
+		if mirror then
+			localToServer[inst] = nil
+			serverToLocal[mirror] = nil
+		end
+		cleanupInstanceState(inst)
+		return
+	end
+
+	if
+		newParent == localStash
+		or FDProtocol.IsProtectedFD(newParent, fdFolder)
+		or (toolHoldersFolder ~= nil and newParent == toolHoldersFolder)
+	then
+		return
+	end
+	lastKnownParent[inst] = newParent
+
+	local newChar = FDProtocol.FindCharacterModel(newParent)
+	if newChar then
+		FDProtocol.PinCharacterRootPriority(newChar)
+		if inst:IsA("BasePart") then
+			stabilizeLocalCharacterPart(inst, newChar)
+		else
+			for _, desc in ipairs(inst:GetDescendants()) do
+				if desc:IsA("BasePart") then
+					stabilizeLocalCharacterPart(desc, newChar)
+				end
+			end
+		end
+	end
+
+	if trackedServer[inst] then
+		if inst:IsA("Tool") then
+			local ownBackpack = localPlayer:FindFirstChildOfClass("Backpack")
+			if newParent == localPlayer.Character or (ownBackpack and newParent == ownBackpack) then
+				return
+			end
+		end
+		local rec = echoReparents[inst]
+		if rec and os.clock() <= rec.expire and rec.parent == newParent then
+			return
+		end
+	end
+
+	if pendingCreatesSet[inst] then
+		return
+	end
+	queuedReparents[inst] = newParent
+	queuedReparentsSet[inst] = true
+end
+
+local function registerTrackedModel(model: Model, isServerModel: boolean)
+	if trackedModelsSet[model] or FDProtocol.IsPlayerCharacterModel(model, Players) then
+		return
+	end
+	trackedModelsSet[model] = true
+	table.insert(trackedModelsList, model)
+	local okS, sc = pcall(model.GetScale, model)
+	if okS and type(sc) == "number" then
+		lastModelScale[model] = sc
+	end
+	if isServerModel then
+		local okP, piv = pcall(model.GetPivot, model)
+		if okP and typeof(piv) == "CFrame" then
+			lastServerModelPivot[model] = piv
+		end
+	end
+end
+
+local function attachSoundAndNpcHooks(inst: Instance, conns: { RBXScriptConnection })
+	if FDConfig.ReplicateSounds and inst:IsA("Sound") then
+		local function sendAction(act: string)
+			if
+				suppressingInstance[inst]
+				or stashedMirrors[inst]
+				or pendingCreatesSet[inst]
+				or promotedPending[inst]
+			then
+				return
+			end
+			if trackedServer[inst] and isEchoSuppressedProp(inst, "_SoundAction", act) then
+				return
+			end
+			local pMap = queuedProps[inst]
+			if not pMap then
+				pMap = {}
+				queuedProps[inst] = pMap
+			end
+			pMap._SoundAction = act
+		end
+		table.insert(
+			conns,
+			inst.Played:Connect(function()
+				sendAction("Play")
+			end)
+		)
+		table.insert(
+			conns,
+			inst.Stopped:Connect(function()
+				sendAction("Stop")
+			end)
+		)
+		table.insert(
+			conns,
+			inst.Paused:Connect(function()
+				sendAction("Pause")
+			end)
+		)
+		table.insert(
+			conns,
+			inst.Resumed:Connect(function()
+				sendAction("Resume")
+			end)
+		)
+	end
+
+	if
+		(inst:IsA("Humanoid") or inst:IsA("Animator"))
+		and not FDProtocol.IsPlayerCharacterModel(FDProtocol.FindCharacterModel(inst), Players)
+	then
+		local okSig, sig = pcall(function()
+			return (inst :: any).AnimationPlayed
+		end)
+		if okSig and sig then
+			table.insert(
+				conns,
+				sig:Connect(function(track: AnimationTrack)
+					if
+						suppressingInstance[inst]
+						or stashedMirrors[inst]
+						or pendingCreatesSet[inst]
+						or FDProtocol.IsPlayerCharacterModel(FDProtocol.FindCharacterModel(inst), Players)
+					then
+						return
+					end
+					local anim = track.Animation
+					if not anim or anim.AnimationId == "" then
+						return
+					end
+					local animId = anim.AnimationId
+					local pMap = queuedProps[inst]
+					if not pMap then
+						pMap = {}
+						queuedProps[inst] = pMap
+					end
+					pMap._PlayAnim = { animId, track.Speed, track.Looped, track.Priority.Value }
+					track.Stopped:Once(function()
+						if inst.Parent ~= nil and (trackedLocal[inst] or trackedServer[inst]) then
+							local sMap = queuedProps[inst]
+							if not sMap then
+								sMap = {}
+								queuedProps[inst] = sMap
+							end
+							sMap._StopAnim = animId
+						end
+					end)
+				end)
+			)
+		end
+	end
+end
+
+hookServerInstance = function(inst: Instance)
+	if trackedServer[inst] or trackedLocal[inst] or stashedMirrors[inst] or isInLocalOnlySubtree(inst) then
+		return
+	end
+	if inst.Parent then
+		lastKnownParent[inst] = inst.Parent
+	end
+	local conns: { RBXScriptConnection } = {}
+	if inst:IsA("ValueBase") then
+		table.insert(
+			conns,
+			(inst :: any).Changed:Connect(function()
+				queuePropertyChange(inst, "Value")
+			end)
+		)
+		table.insert(
+			conns,
+			inst:GetPropertyChangedSignal("Parent"):Connect(function()
+				handleParentChanged(inst)
+			end)
+		)
+	else
+		table.insert(
+			conns,
+			inst.Changed:Connect(function(prop)
+				if prop == "Parent" then
+					handleParentChanged(inst)
+				else
+					queuePropertyChange(inst, prop)
+				end
+			end)
+		)
+	end
+	if FDConfig.ReplicateAttributes then
+		table.insert(
+			conns,
+			inst.AttributeChanged:Connect(function(a)
+				queueAttributeChange(inst, a)
+			end)
+		)
+	end
+	if STREAMING_ENABLED then
+		table.insert(
+			conns,
+			inst.Destroying:Connect(function()
+				explicitlyDestroyed[inst] = true
+			end)
+		)
+	end
+	attachSoundAndNpcHooks(inst, conns)
+	if inst:IsA("Model") then
+		registerTrackedModel(inst, true)
+	end
+	trackedServer[inst] = conns
+end
+
+local function hookLocalInstance(inst: Instance, cid: number)
+	if trackedLocal[inst] then
+		return
+	end
+	local conns: { RBXScriptConnection } = {}
+	if inst:IsA("ValueBase") then
+		table.insert(
+			conns,
+			(inst :: any).Changed:Connect(function()
+				if not pendingCreatesSet[inst] then
+					queuePropertyChange(inst, "Value")
+				end
+			end)
+		)
+		table.insert(
+			conns,
+			inst:GetPropertyChangedSignal("Parent"):Connect(function()
+				handleParentChanged(inst)
+			end)
+		)
+	else
+		table.insert(
+			conns,
+			inst.Changed:Connect(function(prop)
+				if prop == "Parent" then
+					handleParentChanged(inst)
+				elseif not pendingCreatesSet[inst] then
+					queuePropertyChange(inst, prop)
+				end
+			end)
+		)
+	end
+	if FDConfig.ReplicateAttributes then
+		table.insert(
+			conns,
+			inst.AttributeChanged:Connect(function(a)
+				if not pendingCreatesSet[inst] then
+					queueAttributeChange(inst, a)
+				end
+			end)
+		)
+	end
+	attachSoundAndNpcHooks(inst, conns)
+	if inst:IsA("Tool") then
+		table.insert(
+			conns,
+			inst.Activated:Connect(function()
+				if not pendingCreatesSet[inst] and not suppressingInstance[inst] and not promotedPending[inst] then
+					local pMap = queuedProps[inst]
+					if not pMap then
+						pMap = {}
+						queuedProps[inst] = pMap
+					end
+					pMap._ToolActivate = true
+				end
+			end)
+		)
+		table.insert(
+			conns,
+			inst.Deactivated:Connect(function()
+				if not pendingCreatesSet[inst] and not suppressingInstance[inst] and not promotedPending[inst] then
+					local pMap = queuedProps[inst]
+					if not pMap then
+						pMap = {}
+						queuedProps[inst] = pMap
+					end
+					pMap._ToolDeactivate = true
+				end
+			end)
+		)
+	end
+	trackedLocal[inst] = { cid = cid, conns = conns }
+	cidToLocal[cid] = inst
+
+	local char = FDProtocol.FindCharacterModel(inst)
+	if char then
+		FDProtocol.PinCharacterRootPriority(char)
+		if inst:IsA("BasePart") then
+			stabilizeLocalCharacterPart(inst, char)
+		end
+	end
+	if inst:IsA("JointInstance") or inst:IsA("WeldConstraint") then
+		stabilizeLocalJoint(inst)
+	end
+	if inst:IsA("BasePart") then
+		if not localPartsSet[inst] then
+			localPartsSet[inst] = true
+			table.insert(localPartsList, inst)
+		end
+		lastPartCF[inst] = inst.CFrame
+		recentLocalParts[inst] = os.clock() + 4.0
+	elseif inst:IsA("Model") then
+		registerTrackedModel(inst, false)
+	end
+end
+
+local function classifyAndRegister(inst: Instance, isInitialScan: boolean)
+	if isInLocalOnlySubtree(inst) or trackedServer[inst] or trackedLocal[inst] or stashedMirrors[inst] then
+		return
+	end
+
+	-- Engine-managed welds (RightGrip / SeatWeld): never duplicate; sever stashed; track RightGrip.C0/C1!
+	if (inst:IsA("Weld") or inst:IsA("ManualWeld")) and FDProtocol.ENGINE_MANAGED_WELDS[inst.Name] then
+		if inst.Name == "RightGrip" then
+			local p0, p1 = (inst :: Weld).Part0, (inst :: Weld).Part1
+			if (p1 and stashedMirrors[p1]) or (p0 and stashedMirrors[p0]) then
+				pcall(function()
+					inst.Enabled = false
+					(inst :: Weld).Part0 = nil
+					(inst :: Weld).Part1 = nil
+					inst:Destroy()
+				end)
+				return
+			end
+			local limb = inst.Parent
+			if limb and localPlayer.Character and limb:IsDescendantOf(localPlayer.Character) then
+				local rgConn: RBXScriptConnection? = nil
+				rgConn = inst.Changed:Connect(function(cp: string)
+					if inst.Parent == nil then
+						if rgConn then
+							rgConn:Disconnect()
+						end
+						return
+					end
+					if cp == "C0" or cp == "C1" then
+						local pMap = queuedProps[limb]
+						if not pMap then
+							pMap = {}
+							queuedProps[limb] = pMap
+						end
+						if cp == "C0" then
+							pMap._RightGripC0 = (inst :: Weld).C0
+						else
+							pMap._RightGripC1 = (inst :: Weld).C1
+						end
+					end
+				end)
+			end
+		end
+		return
+	end
+
+	local sid = inst:GetAttribute(ATTR_SID)
+	local ownerId = inst:GetAttribute(ATTR_OWNER)
+	local ownerCid = inst:GetAttribute(ATTR_CID)
+
+	if type(ownerId) == "number" and ownerId == MY_USER_ID and type(ownerCid) == "number" then
+		if type(sid) == "number" then
+			seenServerSids[sid] = true
+			knownServerBySid[sid] = inst
+		end
+		stashOwnServerMirror(inst, ownerCid)
+		return
+	end
+
+	if isInitialScan or (type(sid) == "number" and (not seenServerSids[sid] or knownServerBySid[sid] == inst)) then
+		if type(sid) == "number" then
+			seenServerSids[sid] = true
+			knownServerBySid[sid] = inst
+		end
+		if
+			(inst:IsA("Humanoid") or (inst.Name == "HumanoidRootPart" and inst:IsA("BasePart")))
+			and inst.Parent
+			and inst.Parent:IsA("Model")
+		then
+			FDProtocol.PinCharacterRootPriority(inst.Parent)
+		end
+		hookServerInstance(inst)
+		return
+	end
+
+	if inst.ClassName == "TouchTransmitter" then
+		local par = inst.Parent
+		if par and par:IsA("BasePart") and trackedLocal[par] and not pendingCreatesSet[par] then
+			local pMap = queuedProps[par]
+			if not pMap then
+				pMap = {}
+				queuedProps[par] = pMap
+			end
+			pMap._HasTouch = true
+		end
+		return
+	end
+
+	if FDProtocol.IGNORED_CLASSES[inst.ClassName] or FDProtocol.CLONE_ONLY_CLASSES[inst.ClassName] then
+		return
+	end
+	if not FDConfig.ReplicateSounds and inst:IsA("Sound") then
+		return
+	end
+
+	if type(sid) == "number" then
+		local orig = knownServerBySid[sid]
+		if orig and orig ~= inst and orig.ClassName == inst.ClassName then
+			cloneSource[inst] = orig
+		end
+		inst:SetAttribute(ATTR_SID, nil)
+	end
+	if ownerId ~= nil then
+		inst:SetAttribute(ATTR_OWNER, nil)
+	end
+	if ownerCid ~= nil then
+		inst:SetAttribute(ATTR_CID, nil)
+	end
+
+	nextCid += 1
+	local cid = nextCid
+	pendingCreatesSet[inst] = true
+	table.insert(pendingCreates, inst)
+	hookLocalInstance(inst, cid)
+end
+
+local function getDepth(inst: Instance): number
+	local d, curr = 0, inst.Parent
+	while curr and curr ~= game do
+		d += 1
+		curr = curr.Parent
+	end
+	return d
+end
+
+local function snapshotInstance(inst: Instance): ({ any }, { [string]: any }?)
+	if inst:IsA("JointInstance") or inst:IsA("WeldConstraint") then
+		stabilizeLocalJoint(inst)
+	end
+	local props: { any } = {}
+	local pIdx = 0
+	for _, prop in ipairs(FDProtocol.GetPropertiesForInstance(inst)) do
+		local ok, val = pcall(function()
+			return (inst :: any)[prop]
+		end)
+		if ok and val ~= nil then
+			props[pIdx + 1], props[pIdx + 2] = EncodeProp(prop), PackVal(encodeValue(val))
+			pIdx += 2
+		end
+	end
+	if inst:IsA("BasePart") and inst:FindFirstChildOfClass("TouchTransmitter") ~= nil then
+		props[pIdx + 1], props[pIdx + 2] = EncodeProp("_HasTouch"), true
+		pIdx += 2
+	end
+	if inst:IsA("MeshPart") then
+		local okM, mid = pcall(function()
+			return inst.MeshId
+		end)
+		if okM and type(mid) == "string" and mid ~= "" then
+			props[pIdx + 1], props[pIdx + 2] = EncodeProp("_MeshId"), mid
+			pIdx += 2
+		end
+	elseif inst:IsA("WeldConstraint") and inst.Part0 and inst.Part1 then
+		props[pIdx + 1], props[pIdx + 2] = EncodeProp("_WeldRelCF"), inst.Part0.CFrame:ToObjectSpace(inst.Part1.CFrame)
+		pIdx += 2
+	elseif inst:IsA("Model") then
+		local okS, sc = pcall(inst.GetScale, inst)
+		if okS and type(sc) == "number" and math.abs(sc - 1) > 1e-4 then
+			props[pIdx + 1], props[pIdx + 2] = EncodeProp("_ModelScale"), sc
+			pIdx += 2
+		end
+	end
+	if inst:IsA("BasePart") then
+		lastPartCF[inst] = inst.CFrame
+	end
+	local attrs: { [string]: any }? = nil
+	if FDConfig.ReplicateAttributes then
+		for k, v in pairs(inst:GetAttributes()) do
+			if not FDProtocol.INTERNAL_ATTRS[k] then
+				if not attrs then
+					attrs = {}
+				end
+				(attrs :: { [string]: any })[k] = v
+			end
+		end
+	end
+	return props, attrs
+end
+
+-- Incoming server reliable messages
+reliable.OnClientEvent:Connect(function(packet: any)
+	if type(packet) ~= "table" then
+		return
+	end
+	local kind, now = packet.kind, os.clock()
+
+	if kind == "promoted" and type(packet.list) == "table" then
+		-- SINGLE-INSTANCE PROMOTION: Server cloned the entire Car/Tool/Door/NPC natively!
+		-- Destroy our temporary localClone and let the single real serverRoot take over seamlessly!
+		local list = packet.list
+		for i = 1, #list - 1, 2 do
+			local cid, serverRoot = list[i], list[i + 1]
+			if type(cid) == "number" then
+				local localClone = cidToLocal[cid]
+				if localClone then
+					suppressingInstance[localClone] = true
+					for _, desc in ipairs(localClone:GetDescendants()) do
+						suppressingInstance[desc] = true
+						cleanupInstanceState(desc)
+					end
+					cleanupInstanceState(localClone)
+					pcall(function()
+						localClone:Destroy()
+					end)
+					suppressingInstance[localClone] = nil
+				end
+			end
+			if typeof(serverRoot) == "Instance" then
+				local sid = serverRoot:GetAttribute(ATTR_SID)
+				if type(sid) == "number" then
+					seenServerSids[sid] = true
+					knownServerBySid[sid] = serverRoot
+				end
+				hookServerInstance(serverRoot)
+				for _, desc in ipairs(serverRoot:GetDescendants()) do
+					local dsid = desc:GetAttribute(ATTR_SID)
+					if type(dsid) == "number" then
+						seenServerSids[dsid] = true
+						knownServerBySid[dsid] = desc
+					end
+					hookServerInstance(desc)
+				end
+			end
+		end
+	elseif kind == "ack" and type(packet.list) == "table" then
+		local list = packet.list
+		for i = 1, #list - 1, 2 do
+			local cid, serverInst = list[i], list[i + 1]
+			if type(cid) == "number" and typeof(serverInst) == "Instance" then
+				local sid = serverInst:GetAttribute(ATTR_SID)
+				if type(sid) == "number" then
+					seenServerSids[sid] = true
+					knownServerBySid[sid] = serverInst
+				end
+				stashOwnServerMirror(serverInst, cid)
+			end
+		end
+	elseif kind == "notLocal" and type(packet.list) == "table" then
+		for _, entry in ipairs(packet.list) do
+			local fakeCid, inst, isOwner, origCid = entry[1], entry[2], entry[3], entry[4]
+			if type(fakeCid) == "number" then
+				cidToLocal[fakeCid] = nil
+			end
+			if typeof(inst) == "Instance" then
+				pendingCreatesSet[inst] = nil
+				cleanupInstanceState(inst)
+				local sid = inst:GetAttribute(ATTR_SID)
+				if type(sid) == "number" then
+					seenServerSids[sid] = true
+					knownServerBySid[sid] = inst
+				end
+				if isOwner == true and type(origCid) == "number" then
+					stashOwnServerMirror(inst, origCid)
+				else
+					hookServerInstance(inst)
+				end
+			end
+		end
+	elseif kind == "echo" then
+		local expire = now + ECHO_WINDOW
+		if type(packet.props) == "table" then
+			local fp = packet.props
+			for i = 1, #fp - 2, 3 do
+				local inst, prop = fp[i], DecodeProp(fp[i + 1])
+				if typeof(inst) == "Instance" and prop and not stashedMirrors[inst] then
+					local map = echoProps[inst]
+					if not map then
+						map = {}
+						echoProps[inst] = map
+					end
+					local uv = UnpackVal(fp[i + 2])
+					map[prop] = { val = uv, expire = expire }
+					if prop == "_ModelPivotTo" and inst:IsA("Model") and typeof(uv) == "CFrame" then
+						lastServerModelPivot[inst] = uv
+					elseif prop == "_ModelScale" and inst:IsA("Model") and type(uv) == "number" then
+						lastModelScale[inst] = uv
+					end
+				end
+			end
+		end
+		if type(packet.reparents) == "table" then
+			local fr = packet.reparents
+			for i = 1, #fr - 1, 2 do
+				if typeof(fr[i]) == "Instance" and not stashedMirrors[fr[i]] then
+					echoReparents[fr[i]] = { parent = UnpackVal(fr[i + 1]), expire = expire }
+				end
+			end
+		end
+		if type(packet.destroys) == "table" then
+			for _, inst in ipairs(packet.destroys) do
+				if typeof(inst) == "Instance" then
+					echoDestroys[inst] = expire
+				end
+			end
+		end
+		if type(packet.attrs) == "table" then
+			local fa = packet.attrs
+			for i = 1, #fa - 2, 3 do
+				if typeof(fa[i]) == "Instance" and type(fa[i + 1]) == "string" and not stashedMirrors[fa[i]] then
+					local map = echoAttrs[fa[i]]
+					if not map then
+						map = {}
+						echoAttrs[fa[i]] = map
+					end
+					map[fa[i + 1]] = { val = UnpackVal(fa[i + 2]), expire = expire }
+				end
+			end
+		end
+	elseif kind == "ownerSync" then
+		if type(packet.props) == "table" then
+			local fp = packet.props
+			for i = 1, #fp - 2, 3 do
+				local localObj, prop = serverToLocal[fp[i]], DecodeProp(fp[i + 1])
+				if localObj and prop and localObj.Parent ~= nil then
+					suppressingInstance[localObj] = true
+					local val = UnpackVal(fp[i + 2])
+					if typeof(val) == "Instance" and serverToLocal[val] then
+						val = serverToLocal[val]
+					end
+					if prop == "_PromptTrigger" and localObj:IsA("ProximityPrompt") then
+						pcall(function()
+							local od, ol, oh =
+								localObj.MaxActivationDistance, localObj.RequiresLineOfSight, localObj.HoldDuration
+							localObj.MaxActivationDistance, localObj.RequiresLineOfSight, localObj.HoldDuration =
+								1e6, false, 0
+							localObj:InputHoldBegin()
+							localObj:InputHoldEnd()
+							localObj.MaxActivationDistance, localObj.RequiresLineOfSight, localObj.HoldDuration =
+								od, ol, oh
+						end)
+					elseif prop == "_TouchPulse" and localObj:IsA("BasePart") and localObj.Anchored then
+						task.spawn(function()
+							if localObj.Parent == nil or not localObj.Anchored then
+								return
+							end
+							suppressingInstance[localObj] = true
+							local scf, sco, sma = localObj.CFrame, localObj.CanCollide, localObj.Massless
+							pcall(function()
+								localObj.CanCollide, localObj.Massless, localObj.Anchored = false, true, false
+							end)
+							RunService.Stepped:Wait()
+							pcall(function()
+								localObj.Anchored, localObj.CFrame, localObj.CanCollide, localObj.Massless =
+									true, scf, sco, sma
+							end)
+							suppressingInstance[localObj] = nil
+						end)
+					elseif prop == "_SeatOccupant" and (localObj:IsA("Seat") or localObj:IsA("VehicleSeat")) then
+						pcall(function()
+							if typeof(val) == "Instance" and val:IsA("Humanoid") then
+								(localObj :: any):Sit(val)
+							elseif val == nil then
+								local sw = localObj:FindFirstChild("SeatWeld")
+								if sw then
+									sw:Destroy()
+								end
+							end
+						end)
+					elseif prop == "_SoundAction" and localObj:IsA("Sound") then
+						pcall(function()
+							if val == "Play" then
+								localObj:Play()
+							elseif val == "Stop" then
+								localObj:Stop()
+							elseif val == "Pause" then
+								localObj:Pause()
+							elseif val == "Resume" then
+								localObj:Resume()
+							end
+						end)
+					elseif prop == "Playing" and localObj:IsA("Sound") then
+						pcall(function()
+							if val == true then
+								localObj:Play()
+							else
+								localObj:Stop()
+							end
+						end)
+					elseif prop == "WalkToPoint" and localObj:IsA("Humanoid") and typeof(val) == "Vector3" then
+						pcall(function()
+							localObj:MoveTo(val)
+						end)
+					elseif prop == "_ModelPivotTo" and localObj:IsA("Model") and typeof(val) == "CFrame" then
+						pcall(function()
+							localObj:PivotTo(val)
+						end)
+						for _, d in ipairs(localObj:GetDescendants()) do
+							if d:IsA("BasePart") then
+								lastPartCF[d] = d.CFrame
+							end
+						end
+					elseif prop == "_ModelScale" and localObj:IsA("Model") and type(val) == "number" and val > 0 then
+						pcall(function()
+							localObj:ScaleTo(val)
+						end)
+						lastModelScale[localObj] = val
+					else
+						pcall(function()
+							(localObj :: any)[prop] = val
+						end)
+						if prop == "CFrame" and localObj:IsA("BasePart") and typeof(val) == "CFrame" then
+							lastPartCF[localObj] = val
+						end
+					end
+					suppressingInstance[localObj] = nil
+				end
+			end
+		end
+		if type(packet.reparents) == "table" then
+			local fr = packet.reparents
+			for i = 1, #fr - 1, 2 do
+				local localObj = serverToLocal[fr[i]]
+				if localObj and localObj.Parent ~= nil then
+					suppressingInstance[localObj] = true
+					local tp = UnpackVal(fr[i + 1])
+					if typeof(tp) == "Instance" and serverToLocal[tp] then
+						tp = serverToLocal[tp]
+					end
+					pcall(function()
+						localObj.Parent = tp
+					end)
+					suppressingInstance[localObj] = nil
+				end
+			end
+		end
+		if type(packet.attrs) == "table" then
+			local fa = packet.attrs
+			for i = 1, #fa - 2, 3 do
+				local localObj = serverToLocal[fa[i]]
+				if localObj and type(fa[i + 1]) == "string" and localObj.Parent ~= nil then
+					suppressingInstance[localObj] = true
+					pcall(function()
+						localObj:SetAttribute(fa[i + 1], UnpackVal(fa[i + 2]))
+					end)
+					suppressingInstance[localObj] = nil
+				end
+			end
+		end
+		if type(packet.destroys) == "table" then
+			for _, sInst in ipairs(packet.destroys) do
+				local localObj = serverToLocal[sInst]
+				if localObj then
+					suppressingInstance[localObj] = true
+					cleanupInstanceState(localObj)
+					pcall(function()
+						localObj:Destroy()
+					end)
+					suppressingInstance[localObj] = nil
+					localToServer[localObj] = nil
+					serverToLocal[sInst] = nil
+				end
+			end
+		end
+	end
+end)
+
+unreliable.OnClientEvent:Connect(function(kind: string, flatList: any)
+	if type(flatList) ~= "table" then
+		return
+	end
+	if kind == "echo" then
+		local expire = os.clock() + ECHO_WINDOW
+		for i = 1, #flatList - 2, 3 do
+			local inst, prop = flatList[i], DecodeProp(flatList[i + 1])
+			if typeof(inst) == "Instance" and prop and not stashedMirrors[inst] then
+				local map = echoProps[inst]
+				if not map then
+					map = {}
+					echoProps[inst] = map
+				end
+				map[prop] = { val = flatList[i + 2], expire = expire }
+			end
+		end
+	elseif kind == "ownerSync" then
+		for i = 1, #flatList - 2, 3 do
+			local sInst = flatList[i]
+			local localObj = if typeof(sInst) == "Instance" then serverToLocal[sInst] else nil
+			if not localObj and typeof(sInst) == "Instance" then
+				local cid = sInst:GetAttribute(ATTR_CID)
+				if type(cid) == "number" then
+					localObj = cidToLocal[cid]
+				end
+			end
+			local prop = DecodeProp(flatList[i + 1])
+			if localObj and prop and localObj.Parent ~= nil then
+				suppressingInstance[localObj] = true
+				local val = flatList[i + 2]
+				pcall(function()
+					(localObj :: any)[prop] = val
+				end)
+				if prop == "CFrame" and localObj:IsA("BasePart") and typeof(val) == "CFrame" then
+					lastPartCF[localObj] = val
+				end
+				suppressingInstance[localObj] = nil
+			end
+		end
+	end
+end)
+
+-- Watch all 14 services
+local watchedServices: { Instance } = {}
+for _, serviceName in ipairs(FDProtocol.WATCHED_SERVICE_NAMES) do
+	local ok, svc = pcall(game.GetService, game, serviceName)
+	if ok and svc then
+		table.insert(watchedServices, svc)
+		classifyAndRegister(svc, true)
+		svc.DescendantAdded:Connect(function(desc)
+			classifyAndRegister(desc, false)
+		end)
+		svc.DescendantRemoving:Connect(function(desc)
+			if trackedServer[desc] or trackedLocal[desc] then
+				task.defer(function()
+					if desc.Parent == nil and (trackedServer[desc] or trackedLocal[desc]) then
+						handleParentChanged(desc)
+					end
+				end)
+			end
+		end)
+	end
+end
+
+task.spawn(function()
+	local budget, sliceStart = FDConfig.InitialScanSliceBudget, os.clock()
+	for _, svc in ipairs(watchedServices) do
+		local descs = svc:GetDescendants()
+		for i = 1, #descs do
+			classifyAndRegister(descs[i], true)
+			if (i % 64 == 0) and (os.clock() - sliceStart) >= budget then
+				RunService.Heartbeat:Wait()
+				sliceStart = os.clock()
+			end
+		end
+	end
+end)
+
+-- 60Hz Unlimited Flush Loop
+local lastFlush = 0
+RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	if not FDConfig.UnlimitedSpeed then
+		if (now - lastFlush) < (1 / FDConfig.GetAdaptiveClientHz(playerCount)) then
+			return
+		end
+		lastFlush = now
+	end
+
+	-- 1. Flush creations + 1-packet `cloneTrees` for interactive cloned Cars/Tools/Doors/NPCs!
+	local cloneTreesPayload: { any }? = nil
+	local createsPayload: { any }? = nil
+	if #pendingCreates > 0 then
+		local validCreates: { Instance } = {}
+		for _, inst in ipairs(pendingCreates) do
+			if not pendingCreatesSet[inst] or inst.Parent == nil or not inst:IsDescendantOf(game) then
+				pendingCreatesSet[inst] = nil
+				continue
+			end
+			local sid, ownerId, ownerCid =
+				inst:GetAttribute(ATTR_SID), inst:GetAttribute(ATTR_OWNER), inst:GetAttribute(ATTR_CID)
+			if type(ownerId) == "number" and ownerId == MY_USER_ID and type(ownerCid) == "number" then
+				pendingCreatesSet[inst] = nil
+				cleanupInstanceState(inst)
+				if type(sid) == "number" then
+					seenServerSids[sid] = true
+					knownServerBySid[sid] = inst
+				end
+				stashOwnServerMirror(inst, ownerCid)
+				continue
+			elseif type(sid) == "number" and not seenServerSids[sid] then
+				pendingCreatesSet[inst] = nil
+				cleanupInstanceState(inst)
+				seenServerSids[sid] = true
+				knownServerBySid[sid] = inst
+				hookServerInstance(inst)
+				continue
+			end
+			table.insert(validCreates, inst)
+		end
+		table.clear(pendingCreates)
+
+		if #validCreates > 1 then
+			local depths: { [Instance]: number } = {}
+			for _, inst in ipairs(validCreates) do
+				depths[inst] = getDepth(inst)
+			end
+			table.sort(validCreates, function(a, b)
+				if depths[a] ~= depths[b] then
+					return depths[a] < depths[b]
+				end
+				local ra, rb = trackedLocal[a], trackedLocal[b]
+				return (if ra then ra.cid else 0) < (if rb then rb.cid else 0)
+			end)
+		end
+
+		-- Identify promotable `cloneTree` roots first so their descendants are sent in 1 single packet!
+		local promotedRoots: { [Instance]: boolean } = {}
+		for _, inst in ipairs(validCreates) do
+			local src = cloneSource[inst]
+			if src and isPromotableInteractiveClone(inst) then
+				local hasPromotedAnc = false
+				local anc: Instance? = inst.Parent
+				while anc and anc ~= game do
+					if promotedRoots[anc] then
+						hasPromotedAnc = true
+						break
+					end
+					anc = anc.Parent
+				end
+				if not hasPromotedAnc then
+					promotedRoots[inst] = true
+					promotedPending[inst] = true
+					for _, desc in ipairs(inst:GetDescendants()) do
+						promotedPending[desc] = true
+						pendingCreatesSet[desc] = nil
+					end
+					local rec = trackedLocal[inst]
+					if rec then
+						pendingCreatesSet[inst] = nil
+						cloneSource[inst] = nil
+						local pivot: CFrame? = nil
+						local scale: number? = nil
+						if inst:IsA("Model") then
+							local okP, p = pcall(inst.GetPivot, inst)
+							if okP and typeof(p) == "CFrame" then
+								pivot = p
+							end
+							local okS, s = pcall(inst.GetScale, inst)
+							if okS and type(s) == "number" then
+								scale = s
+							end
+						elseif inst:IsA("BasePart") then
+							pivot = inst.CFrame
+						end
+						if not cloneTreesPayload then
+							cloneTreesPayload = {}
+						end
+						table.insert(cloneTreesPayload :: { any }, {
+							cid = rec.cid,
+							src = encodeValue(src),
+							par = encodeValue(inst.Parent),
+							inst = inst,
+							name = inst.Name,
+							pivot = pivot,
+							scale = scale,
+						})
+					end
+				end
+			end
+		end
+
+		local batchLimit = if FDConfig.UnlimitedSpeed then math.huge else FDConfig.MaxCreatesPerBatch
+		local count = 0
+		for idx, inst in ipairs(validCreates) do
+			if promotedPending[inst] then
+				pendingCreatesSet[inst] = nil
+				continue
+			end
+			if count >= batchLimit then
+				for j = idx, #validCreates do
+					if not promotedPending[validCreates[j]] then
+						table.insert(pendingCreates, validCreates[j])
+					end
+				end
+				break
+			end
+			local rec = trackedLocal[inst]
+			if rec then
+				pendingCreatesSet[inst] = nil
+				local props, attrs = snapshotInstance(inst)
+				local src = cloneSource[inst]
+				cloneSource[inst] = nil
+				if not createsPayload then
+					createsPayload = {}
+				end
+				local okT, rawTags = pcall(CollectionService.GetTags, CollectionService, inst)
+				table.insert(createsPayload :: { any }, {
+					cid = rec.cid,
+					cls = inst.ClassName,
+					par = encodeValue(inst.Parent),
+					inst = inst,
+					src = if src then encodeValue(src) else nil,
+					props = props,
+					attrs = attrs,
+					tags = if okT and type(rawTags) == "table" and #rawTags > 0 then rawTags else nil,
+				})
+				count += 1
+			end
+		end
+	end
+
+	-- 2. Continuous streams + C++ MoveTo/PivotTo/ScaleTo & multi-part AssemblyRootPart scanner
+	local unreliablePayload: { any }? = nil
+	local uIdx = 0
+	for inst, propsMap in pairs(streamStates) do
+		if inst.Parent == nil then
+			streamStates[inst] = nil
+			continue
+		end
+		local hasAny = false
+		for prop, st in pairs(propsMap) do
+			hasAny = true
+			if st.dirty and (now - st.lastSentTime) >= STREAM_INTERVAL then
+				st.dirty = false
+				st.lastSentTime = now
+				if not unreliablePayload then
+					unreliablePayload = {}
+				end
+				local uList = unreliablePayload :: { any }
+				uList[uIdx + 1], uList[uIdx + 2], uList[uIdx + 3] = getTargetRef(inst), EncodeProp(prop), st.lastVal
+				uIdx += 3
+			elseif st.needsSettle and not st.dirty and (now - st.lastChangeTime) >= SETTLE_TIME then
+				st.needsSettle = false
+				local pMap = queuedProps[inst]
+				if not pMap then
+					pMap = {}
+					queuedProps[inst] = pMap
+				end
+				pMap[prop] = st.lastVal
+			elseif not st.dirty and not st.needsSettle and (now - st.lastChangeTime) > 1.0 then
+				propsMap[prop] = nil
+			end
+		end
+		if not hasAny then
+			streamStates[inst] = nil
+		end
+	end
+
+	local encCF, encLV, encAV =
+		EncodeProp("CFrame"), EncodeProp("AssemblyLinearVelocity"), EncodeProp("AssemblyAngularVelocity")
+	local checkedThisTick: { [BasePart]: boolean } = {}
+	local function checkPartTransform(part: BasePart)
+		if
+			checkedThisTick[part]
+			or not trackedLocal[part]
+			or pendingCreatesSet[part]
+			or suppressingInstance[part]
+			or promotedPending[part]
+		then
+			return
+		end
+		checkedThisTick[part] = true
+		if part.Parent == nil or not part:IsDescendantOf(workspace) or isAttachedToPlayerCharacter(part) then
+			return
+		end
+		local cf, lastCf = part.CFrame, lastPartCF[part]
+		if part.Anchored then
+			if lastCf == nil or not FDProtocol.ValuesNearlyEqual(cf, lastCf, 0.005) then
+				lastPartCF[part] = cf
+				local pMap = queuedProps[part]
+				if not pMap then
+					pMap = {}
+					queuedProps[part] = pMap
+				end
+				pMap.CFrame = PackVal(cf)
+			end
+		else
+			local root = part.AssemblyRootPart
+			if root ~= nil and root ~= part then
+				return
+			end
+			if lastCf == nil or not FDProtocol.ValuesNearlyEqual(cf, lastCf, 0.025) then
+				lastPartCF[part] = cf
+				unanchoredNeedsSettle[part] = now
+				if not unreliablePayload then
+					unreliablePayload = {}
+				end
+				local ref, uList = getTargetRef(part), unreliablePayload :: { any }
+				uList[uIdx + 1], uList[uIdx + 2], uList[uIdx + 3] = ref, encCF, cf
+				uList[uIdx + 4], uList[uIdx + 5], uList[uIdx + 6] = ref, encLV, part.AssemblyLinearVelocity
+				uList[uIdx + 7], uList[uIdx + 8], uList[uIdx + 9] = ref, encAV, part.AssemblyAngularVelocity
+				uIdx += 9
+			elseif unanchoredNeedsSettle[part] and (now - unanchoredNeedsSettle[part]) >= SETTLE_TIME then
+				unanchoredNeedsSettle[part] = nil
+				lastPartCF[part] = cf
+				local pMap = queuedProps[part]
+				if not pMap then
+					pMap = {}
+					queuedProps[part] = pMap
+				end
+				pMap.CFrame = PackVal(cf)
+			end
+		end
+	end
+
+	for part, exp in pairs(recentLocalParts) do
+		if now > exp or not trackedLocal[part] or part.Parent == nil then
+			recentLocalParts[part] = nil
+		else
+			checkPartTransform(part)
+		end
+	end
+	for part in pairs(unanchoredNeedsSettle) do
+		if not trackedLocal[part] or part.Parent == nil or part.Anchored then
+			unanchoredNeedsSettle[part] = nil
+		else
+			checkPartTransform(part)
+		end
+	end
+
+	local numParts = #localPartsList
+	if numParts > 0 then
+		local scanMax = math.min(if FDConfig.UnlimitedSpeed then 512 else 96, numParts)
+		for _ = 1, scanMax do
+			if #localPartsList == 0 then
+				break
+			end
+			if localPartsCursor > #localPartsList then
+				localPartsCursor = 1
+			end
+			local p = localPartsList[localPartsCursor]
+			if not p or not trackedLocal[p] or p.Parent == nil then
+				local last = #localPartsList
+				localPartsList[localPartsCursor] = localPartsList[last]
+				localPartsList[last] = nil
+				localPartsSet[p] = nil
+			else
+				checkPartTransform(p)
+				localPartsCursor += 1
+			end
+		end
+	end
+
+	local numModels = #trackedModelsList
+	if numModels > 0 then
+		local mMax = math.min(if FDConfig.UnlimitedSpeed then 256 else 48, numModels)
+		for _ = 1, mMax do
+			if #trackedModelsList == 0 then
+				break
+			end
+			if modelsCursor > #trackedModelsList then
+				modelsCursor = 1
+			end
+			local m = trackedModelsList[modelsCursor]
+			if
+				not m
+				or (not trackedLocal[m] and not trackedServer[m])
+				or m.Parent == nil
+				or FDProtocol.IsPlayerCharacterModel(m, Players)
+			then
+				local last = #trackedModelsList
+				trackedModelsList[modelsCursor] = trackedModelsList[last]
+				trackedModelsList[last] = nil
+				if m then
+					trackedModelsSet[m] = nil
+				end
+			else
+				if not pendingCreatesSet[m] and not suppressingInstance[m] and not promotedPending[m] then
+					local okS, sc = pcall(m.GetScale, m)
+					if okS and type(sc) == "number" then
+						local prev = lastModelScale[m]
+						if prev ~= nil and math.abs(sc - prev) > 1e-4 then
+							lastModelScale[m] = sc
+							if not (trackedServer[m] and isEchoSuppressedProp(m, "_ModelScale", sc)) then
+								local pMap = queuedProps[m]
+								if not pMap then
+									pMap = {}
+									queuedProps[m] = pMap
+								end
+								pMap._ModelScale = sc
+							end
+						elseif prev == nil then
+							lastModelScale[m] = sc
+						end
+					end
+					if trackedServer[m] and m:IsDescendantOf(workspace) then
+						local okP, piv = pcall(m.GetPivot, m)
+						if okP and typeof(piv) == "CFrame" then
+							local prev = lastServerModelPivot[m]
+							if prev ~= nil and not FDProtocol.ValuesNearlyEqual(piv, prev, 0.05) then
+								lastServerModelPivot[m] = piv
+								local pp = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+								if pp and not isEchoSuppressedProp(m, "_ModelPivotTo", piv) then
+									if
+										pp.Anchored
+										or (
+											(piv.Position - prev.Position).Magnitude > 3.0
+											and pp.AssemblyLinearVelocity.Magnitude < 20
+										)
+									then
+										local pMap = queuedProps[m]
+										if not pMap then
+											pMap = {}
+											queuedProps[m] = pMap
+										end
+										pMap._ModelPivotTo = piv
+									end
+								end
+							elseif prev == nil then
+								lastServerModelPivot[m] = piv
+							end
+						end
+					end
+				end
+				modelsCursor += 1
+			end
+		end
+	end
+
+	if unreliablePayload then
+		fireUnreliableServerChunked(unreliablePayload)
+	end
+
+	-- 3..6. Flush reliable props, reparents, attrs, destroys
+	local propsPayload: { any }? = nil
+	local pIdx, propCount = 0, 0
+	local propLimit = if FDConfig.UnlimitedSpeed then math.huge else FDConfig.MaxPropsPerBatch
+	for inst, pMap in pairs(queuedProps) do
+		if propCount >= propLimit then
+			break
+		end
+		local ref = getTargetRef(inst)
+		for prop, val in pairs(pMap) do
+			if not propsPayload then
+				propsPayload = {}
+			end
+			local list = propsPayload :: { any }
+			list[pIdx + 1], list[pIdx + 2] = ref, EncodeProp(prop)
+			list[pIdx + 3] = if val == FDProtocol.NIL_SENTINEL then val else PackVal(encodeValue(val))
+			pIdx += 3
+			propCount += 1
+		end
+		queuedProps[inst] = nil
+	end
+
+	local reparentsPayload: { any }? = nil
+	local rIdx = 0
+	for inst in pairs(queuedReparentsSet) do
+		if not reparentsPayload then
+			reparentsPayload = {}
+		end
+		local list = reparentsPayload :: { any }
+		list[rIdx + 1], list[rIdx + 2] = getTargetRef(inst), PackVal(encodeValue(queuedReparents[inst]))
+		rIdx += 2
+	end
+	table.clear(queuedReparentsSet)
+	table.clear(queuedReparents)
+
+	local attrsPayload: { any }? = nil
+	local aIdx = 0
+	for inst, aMap in pairs(queuedAttrs) do
+		local ref = getTargetRef(inst)
+		for k, v in pairs(aMap) do
+			if not attrsPayload then
+				attrsPayload = {}
+			end
+			local list = attrsPayload :: { any }
+			list[aIdx + 1], list[aIdx + 2], list[aIdx + 3] = ref, k, PackVal(v)
+			aIdx += 3
+		end
+		queuedAttrs[inst] = nil
+	end
+
+	local destroysPayload: { any }? = nil
+	if #queuedDestroys > 0 then
+		destroysPayload = table.clone(queuedDestroys)
+		table.clear(queuedDestroys)
+		table.clear(queuedDestroysInstSet)
+	end
+
+	if cloneTreesPayload or createsPayload or propsPayload or reparentsPayload or attrsPayload or destroysPayload then
+		reliable:FireServer({
+			cloneTrees = cloneTreesPayload,
+			creates = createsPayload,
+			props = propsPayload,
+			reparents = reparentsPayload,
+			attrs = attrsPayload,
+			destroys = destroysPayload,
+		})
+	end
+end)
+]]></string>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>
